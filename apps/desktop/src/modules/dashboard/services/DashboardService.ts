@@ -1,4 +1,8 @@
-import { currentMonth, formatDateValue } from "@/core/formatting";
+import {
+    currentMonth,
+    formatDateValue,
+    toISODateString,
+} from "@/core/formatting";
 import { DEFAULT_SETTINGS, SETTING_KEYS } from "@/modules/settings/constants";
 import { AccountService } from "@/modules/accounts/services";
 import { AccountType, type Account } from "@/modules/accounts/types";
@@ -21,8 +25,13 @@ import { EMIScheduleService } from "@/modules/loans/services/EMIScheduleService"
 import { InstitutionService } from "@/modules/institutions/services/InstitutionService";
 import {
     BudgetService,
+    buildAccountCurrencyMap,
+    buildAccountEntityMap,
+    buildCategoryParentMap,
+    buildRefundLinkMap,
     buildBudgetReportRows,
     calculateBudgetSpending,
+    currencyFractionDigits,
     resolveBudgetCurrencyScopes,
     selectBudgetsForMonth,
 } from "@/modules/budgets/services";
@@ -621,8 +630,28 @@ export function computeTopExpenseTransactions(
  *   exist in more than one currency, only the primary scope is shown
  *   here and `hasOtherCurrencies` is set; the Budgets page shows them
  *   all. Amounts are never summed or converted across currencies.
+ * - Phase A1: like BudgetsPage, the primary scope honours the app's
+ *   configured default currency (`appDefaultCurrencyCode`), only
+ *   transactions booked on accounts in that currency count
+ *   (`accountCurrencyById`), and amounts are rounded to that currency's
+ *   precision - so the card and the Budgets page agree.
+ * - Phase A2: the card is an ACTIVE-budget overview. Inactive budgets
+ *   never reach its totals or rows (calculateBudgetSpending keeps them in
+ *   `inactiveLines`, which this card does not read) and never decide its
+ *   currency scope; the Budgets page shows them, marked Inactive.
  * ---------------------------------------------------------------------
  */
+
+/** Optional inputs to DashboardService.getSummary. */
+export interface DashboardSummaryOptions {
+    /**
+     * The app's configured default currency code (general.default_currency,
+     * from useDisplaySettings). Used for the budget overview's currency
+     * scope, exactly as BudgetsPage does. Omitted, each currency's own
+     * isDefault flag decides (the previous behaviour).
+     */
+    defaultCurrencyCode?: string;
+}
 
 const EMPTY_BUDGET_OVERVIEW: DashboardBudgetOverview = {
     currencyId: null,
@@ -645,18 +674,45 @@ export function computeDashboardBudgetOverview(input: {
     categoryNameById: ReadonlyMap<string, string>;
     /** Any date within the calendar month to report on. */
     month: Date;
+    /** account id -> currency id (see buildAccountCurrencyMap). */
+    accountCurrencyById?: ReadonlyMap<string, string>;
+    /**
+     * account id -> business entity id (see buildAccountEntityMap) -
+     * entity budgets count only their entity's spending (Phase A3, D5).
+     */
+    accountEntityById?: ReadonlyMap<string, string | null>;
+    /**
+     * category id -> parent id (see buildCategoryParentMap) - a budget
+     * that includes its subcategories counts their spending (Phase A3,
+     * D6).
+     */
+    categoryParentById?: ReadonlyMap<string, string | null>;
+    /**
+     * refund id -> original expense id (see buildRefundLinkMap) - an
+     * explicitly linked refund reduces its original's category spending
+     * (Phase A4, D7).
+     */
+    refundOfTransactionById?: ReadonlyMap<string, string>;
+    /**
+     * The app's configured default currency code (general.default_currency)
+     * - the same value BudgetsPage passes to resolveBudgetCurrencyScopes.
+     */
+    appDefaultCurrencyCode?: string;
     emiInterestByTransactionId?: ReadonlyMap<string, number>;
     creditCardAccountIds?: ReadonlySet<string>;
     transferCategoryIds?: ReadonlySet<string>;
 }): DashboardBudgetOverview {
+    // Active budgets only decide the scope (Phase A2) - a currency whose
+    // budgets are all inactive has nothing to show on this card.
     const applicableBudgets = selectBudgetsForMonth(
         input.budgets,
         input.month
-    );
+    ).filter(budget => budget.isActive);
 
     const scopeIds = resolveBudgetCurrencyScopes(
         applicableBudgets,
-        input.currencies
+        input.currencies,
+        input.appDefaultCurrencyCode
     );
 
     const currencyId = scopeIds[0] ?? null;
@@ -665,11 +721,21 @@ export function computeDashboardBudgetOverview(input: {
         return EMPTY_BUDGET_OVERVIEW;
     }
 
+    const currencyCode =
+        input.currencies.find(
+            currency => currency.id === currencyId
+        )?.code ?? null;
+
     const summary = calculateBudgetSpending({
         budgets: input.budgets,
         transactions: input.transactions,
         month: input.month,
         currencyId,
+        accountCurrencyById: input.accountCurrencyById,
+        accountEntityById: input.accountEntityById,
+        categoryParentById: input.categoryParentById,
+        refundOfTransactionById: input.refundOfTransactionById,
+        fractionDigits: currencyFractionDigits(currencyCode),
         emiInterestByTransactionId:
             input.emiInterestByTransactionId,
         creditCardAccountIds:
@@ -683,11 +749,6 @@ export function computeDashboardBudgetOverview(input: {
         input.categoryNameById
     );
 
-    const currencyCode =
-        input.currencies.find(
-            currency => currency.id === currencyId
-        )?.code ?? null;
-
     return {
         currencyId,
         currencyCode,
@@ -696,9 +757,7 @@ export function computeDashboardBudgetOverview(input: {
         actualSpending: summary.budgetedActual,
         remaining: summary.totalRemaining,
         percentageUsed: summary.totalPercentageUsed,
-        overBudget:
-            summary.budgetedActual >
-            summary.totalBudgetAmount,
+        overBudget: summary.totalOverBudget,
         unbudgetedSpending:
             summary.unbudgetedSpending,
         uncategorizedSpending:
@@ -819,19 +878,20 @@ export function computeDashboardInvestmentSummary(
     };
 }
 
+/**
+ * Whole calendar days from the local calendar day of `asOf` to the
+ * YYYY-MM-DD `date`. Both sides are compared as plain calendar dates
+ * (parsed at UTC midnight, never local time), so neither the timezone
+ * nor a daylight-saving change can shift the result by a day.
+ */
 function getDaysUntil(
     date: string,
     asOf: Date = new Date()
 ): number {
-    const today = new Date(asOf);
-    const target = new Date(`${date}T00:00:00`);
+    const today = Date.parse(`${toISODateString(asOf)}T00:00:00Z`);
+    const target = Date.parse(`${date.slice(0, 10)}T00:00:00Z`);
 
-    today.setHours(0, 0, 0, 0);
-
-    return Math.ceil(
-        (target.getTime() - today.getTime()) /
-            (1000 * 60 * 60 * 24)
-    );
+    return Math.round((target - today) / 86_400_000);
 }
 
 /**
@@ -865,6 +925,119 @@ export function computeEmiDueInfo(
             ? scheduleDaysOverdue(schedule, asOf)
             : 0,
     };
+}
+
+/** One entry of the Dashboard's Upcoming EMIs card / schedule dialog. */
+export type UpcomingEmi = DashboardSummary["upcomingEMIs"][number];
+
+/**
+ * The Upcoming EMIs card's list - pure, so its scope is unit tested.
+ *
+ * Scope (one meaning, used by the card's count, its preview and the
+ * schedule dialog alike): every UNPAID (UPCOMING/PARTIAL) instalment of
+ * an ACTIVE loan that is due in the current calendar month of `asOf`,
+ * plus any still-unpaid instalment from an earlier month (overdue, flagged
+ * fromEarlierMonth). PAID rows never appear. Nothing is capped: the card
+ * previews the first two and the dialog lists them all.
+ *
+ * dueDate stays the stored YYYY-MM-DD string - formatting is the card's
+ * job (formatting it here and again in the card is what used to blank or
+ * swap dates). Month membership is a plain string comparison on that
+ * value, so no timezone conversion is involved.
+ */
+export function buildUpcomingEmis(input: {
+    loans: readonly Loan[];
+    schedules: readonly {
+        id: string;
+        loanId: string;
+        dueDate: string;
+        status: string;
+        totalAmount: number;
+        paidAmount?: number | null;
+        outstandingPrincipal: number;
+    }[];
+    institutionNames: ReadonlyMap<string, string>;
+    asOf?: Date;
+}): UpcomingEmi[] {
+    const asOf = input.asOf ?? new Date();
+    const currentMonthKey = toISODateString(asOf).slice(0, 7);
+    const loansById = new Map(
+        input.loans
+            .filter(loan => loan.status === "ACTIVE")
+            .map(loan => [loan.id, loan])
+    );
+
+    const entries: UpcomingEmi[] = [];
+
+    for (const schedule of input.schedules) {
+        if (
+            schedule.status !== "UPCOMING" &&
+            schedule.status !== "PARTIAL"
+        ) {
+            continue;
+        }
+
+        const loan = loansById.get(schedule.loanId);
+
+        if (!loan) {
+            continue;
+        }
+
+        const dueDate = schedule.dueDate.slice(0, 10);
+        const monthKey = dueDate.slice(0, 7);
+
+        if (monthKey > currentMonthKey) {
+            continue;
+        }
+
+        const { dueIn, isOverdue, daysOverdue } = computeEmiDueInfo(
+            { dueDate, status: schedule.status },
+            asOf
+        );
+
+        const progress =
+            loan.principalAmount > 0
+                ? Math.min(
+                      100,
+                      Math.max(
+                          0,
+                          (1 -
+                              schedule.outstandingPrincipal /
+                                  loan.principalAmount) *
+                              100
+                      )
+                  )
+                : 0;
+
+        entries.push({
+            id: schedule.id,
+            title: loan.name,
+            lender:
+                input.institutionNames.get(
+                    loan.lenderInstitutionId ?? ""
+                ) ?? "Lender",
+            amount: Math.max(
+                0,
+                toNumber(schedule.totalAmount) -
+                    toNumber(schedule.paidAmount)
+            ),
+            dueDate,
+            dueIn,
+            isOverdue,
+            daysOverdue,
+            // Passed through as stored; read-only, for display.
+            status: schedule.status,
+            fromEarlierMonth: monthKey < currentMonthKey,
+            progress,
+            type: getEMIType(loan.loanType),
+        });
+    }
+
+    return entries.sort(
+        (a, b) =>
+            a.dueDate.localeCompare(b.dueDate) ||
+            a.title.localeCompare(b.title)
+    );
 }
 
 function getEMIType(
@@ -1281,7 +1454,8 @@ export class DashboardService {
         new InvestmentTransactionRepository();
 
     async getSummary(
-        range: DashboardDateRange = rangeFromDays()
+        range: DashboardDateRange = rangeFromDays(),
+        options: DashboardSummaryOptions = {}
     ): Promise<DashboardSummary> {
         // A period ending in the past shows Bank Balance / Cash On Hand /
         // Net Worth AS OF its end date; otherwise the current figures,
@@ -1301,6 +1475,9 @@ export class DashboardService {
             emiInterestByTransactionId,
             loanPayments,
             investmentTransactions,
+            categoryParentLinks,
+            allCreditCardAccountIds,
+            refundLinks,
         ] = await Promise.all([
             this.accountService.getAll(),
             this.transactionService.getAll(),
@@ -1320,6 +1497,12 @@ export class DashboardService {
             balanceAsOf
                 ? this.investmentTransactionRepository.getAll()
                 : Promise.resolve([]),
+            // Phase A3 (D6): soft-deleted categories included.
+            this.budgetService.getCategoryParentLinks(),
+            // Phase A4: soft-deleted credit cards included.
+            this.budgetService.getCreditCardAccountIds(),
+            // Phase A4 (D7): explicit refund links.
+            this.budgetService.getRefundLinks(),
         ]);
 
         const rangeStart = range.start;
@@ -1552,6 +1735,8 @@ export class DashboardService {
          * Read directly from each active loan's real
          * loan_payment_schedule rows (UPCOMING/PARTIAL) - never
          * derived from maturity/start dates and never invented.
+         * Scope (current calendar month + earlier overdue) lives in
+         * buildUpcomingEmis.
          */
 
         const institutionNames = new Map(
@@ -1575,78 +1760,11 @@ export class DashboardService {
             )
         ).flat();
 
-        const upcomingEMIs = loanSchedules
-            .filter(
-                schedule =>
-                    schedule.status === "UPCOMING" ||
-                    schedule.status === "PARTIAL"
-            )
-            .map(schedule => {
-                const loan = activeLoans.find(
-                    item => item.id === schedule.loanId
-                );
-
-                if (!loan) {
-                    return null;
-                }
-
-                const {
-                    dueIn,
-                    isOverdue,
-                    daysOverdue,
-                } = computeEmiDueInfo(schedule);
-
-                const progress =
-                    loan.principalAmount > 0
-                        ? Math.min(
-                              100,
-                              Math.max(
-                                  0,
-                                  (
-                                      1 -
-                                      schedule.outstandingPrincipal /
-                                          loan.principalAmount
-                                  ) * 100
-                              )
-                          )
-                        : 0;
-
-                return {
-                    id: schedule.id,
-                    title: loan.name,
-                    lender:
-                        institutionNames.get(
-                            loan.lenderInstitutionId ?? ""
-                        ) ?? "Lender",
-                    amount: Math.max(
-                        0,
-                        toNumber(schedule.totalAmount) -
-                            toNumber(schedule.paidAmount)
-                    ),
-                    dueDate: formatDateValue(
-                        schedule.dueDate,
-                        String(DEFAULT_SETTINGS[SETTING_KEYS.DATE_FORMAT])
-                    ),
-                    dueIn,
-                    isOverdue,
-                    daysOverdue,
-                    progress,
-                    type: getEMIType(
-                        loan.loanType
-                    ),
-                };
-            })
-            .filter(
-                (
-                    emi
-                ): emi is NonNullable<typeof emi> =>
-                    emi !== null
-            )
-            .sort(
-                (a, b) =>
-                    a.dueIn - b.dueIn
-            )
-            .slice(0, 5);
+        const upcomingEMIs = buildUpcomingEmis({
+            loans: activeLoans,
+            schedules: loanSchedules,
+            institutionNames,
+        });
         /*
          * ---------------------------------------------------------
          * BUDGET OVERVIEW - current calendar month, engine-backed.
@@ -1663,15 +1781,18 @@ export class DashboardService {
             ])
         );
 
-        const creditCardAccountIds = new Set(
-            accounts
+        // Phase A4: soft-deleted cards too, so a payment to a
+        // since-deleted card is still not counted as spending.
+        const creditCardAccountIds = new Set([
+            ...accounts
                 .filter(
                     account =>
                         account.type ===
                         AccountType.CREDIT_CARD
                 )
-                .map(account => account.id)
-        );
+                .map(account => account.id),
+            ...allCreditCardAccountIds,
+        ]);
 
         const budgetOverview =
             computeDashboardBudgetOverview({
@@ -1681,6 +1802,16 @@ export class DashboardService {
                 categoryNameById:
                     budgetCategoryNameById,
                 month: currentMonth(),
+                accountCurrencyById:
+                    buildAccountCurrencyMap(accounts),
+                accountEntityById:
+                    buildAccountEntityMap(accounts),
+                categoryParentById:
+                    buildCategoryParentMap(categoryParentLinks),
+                refundOfTransactionById:
+                    buildRefundLinkMap(refundLinks),
+                appDefaultCurrencyCode:
+                    options.defaultCurrencyCode,
                 emiInterestByTransactionId,
                 creditCardAccountIds,
                 transferCategoryIds,
@@ -1816,16 +1947,21 @@ export class DashboardService {
     async getCashFlow(
         range: DashboardDateRange = rangeFromDays()
     ): Promise<CashFlowPoint[]> {
-        const [transactions, emiInterestByTransactionId] =
+        const [transactions, emiInterestByTransactionId, categories] =
             await Promise.all([
                 this.transactionService.getAll(),
                 this.emiScheduleService.getInterestByTransactionId(),
+                this.categoryService.getAll(),
             ]);
 
+        // Transfers excluded exactly as getSummary does - without this a
+        // card's own period counted transfer-category transactions that
+        // the dashboard-range figures leave out.
         return computeCashFlowSeries(
             transactions,
             range,
-            emiInterestByTransactionId
+            emiInterestByTransactionId,
+            transferCategoryIdSet(categories)
         );
     }
 
@@ -1839,16 +1975,21 @@ export class DashboardService {
     async getExpenseBreakdown(
         range: DashboardDateRange = rangeFromDays()
     ): Promise<ExpenseBreakdownItem[]> {
-        const [transactions, emiInterestByTransactionId] =
+        const [transactions, emiInterestByTransactionId, categories] =
             await Promise.all([
                 this.transactionService.getAll(),
                 this.emiScheduleService.getInterestByTransactionId(),
+                this.categoryService.getAll(),
             ]);
 
+        // Transfers excluded exactly as getSummary does - without this a
+        // card's own period counted transfer-category transactions that
+        // the dashboard-range figures leave out.
         return computeTopExpenseTransactions(
             transactions,
             range,
-            emiInterestByTransactionId
+            emiInterestByTransactionId,
+            transferCategoryIdSet(categories)
         );
     }
 }

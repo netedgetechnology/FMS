@@ -21,6 +21,7 @@ export class BudgetRepository extends Repository {
                 currency_id AS currencyId,
                 alert_threshold AS alertThreshold,
                 is_active AS isActive,
+                include_child_categories AS includeChildCategories,
                 created_at AS createdAt,
                 updated_at AS updatedAt
             FROM budgets
@@ -47,6 +48,7 @@ export class BudgetRepository extends Repository {
                 currency_id AS currencyId,
                 alert_threshold AS alertThreshold,
                 is_active AS isActive,
+                include_child_categories AS includeChildCategories,
                 created_at AS createdAt,
                 updated_at AS updatedAt
             FROM budgets
@@ -77,11 +79,12 @@ export class BudgetRepository extends Repository {
                 currency_id,
                 alert_threshold,
                 is_active,
+                include_child_categories,
                 created_at,
                 updated_at
             )
             VALUES
-            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `,
             [
                 budget.id,
@@ -95,6 +98,7 @@ export class BudgetRepository extends Repository {
                 budget.currencyId,
                 budget.alertThreshold,
                 budget.isActive ? 1 : 0,
+                budget.includeChildCategories ? 1 : 0,
                 budget.createdAt,
                 budget.updatedAt,
             ]
@@ -118,6 +122,7 @@ export class BudgetRepository extends Repository {
                 currency_id = ?,
                 alert_threshold = ?,
                 is_active = ?,
+                include_child_categories = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
               AND deleted_at IS NULL
@@ -133,9 +138,49 @@ export class BudgetRepository extends Repository {
                 budget.currencyId,
                 budget.alertThreshold ?? 80,
                 (budget.isActive ?? true) ? 1 : 0,
+                budget.includeChildCategories ? 1 : 0,
                 budget.id,
             ]
         );
+    }
+
+    /**
+     * Phase A3 (D6): every category's parent link, INCLUDING soft-deleted
+     * categories - spending still filed under a deleted subcategory must
+     * stay inside its parent's budget. Only id / parent_id are read.
+     */
+    async getCategoryParentLinks(): Promise<
+        { id: string; parentId: string | null }[]
+    > {
+        return await this.select<{
+            id: string;
+            parentId: string | null;
+        }>(
+            `
+            SELECT
+                id,
+                parent_id AS parentId
+            FROM categories
+            `
+        );
+    }
+
+    /**
+     * Phase A4: the id of every CREDIT_CARD account, INCLUDING
+     * soft-deleted cards - a bill payment whose card reference points at
+     * a card that was later deleted must still not count as spending.
+     * Only ids are read.
+     */
+    async getCreditCardAccountIds(): Promise<string[]> {
+        const rows = await this.select<{ id: string }>(
+            `
+            SELECT id
+            FROM accounts
+            WHERE account_type = 'CREDIT_CARD'
+            `
+        );
+
+        return rows.map(row => row.id);
     }
 
     async delete(id: string): Promise<void> {

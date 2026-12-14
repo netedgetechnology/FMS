@@ -7,7 +7,14 @@ import {
     DialogTitle,
 } from "@/components/ui/dialog";
 
+import {
+    currentBudgetValues,
+    liveVersionsOf,
+    localToday,
+} from "../services/budgetVersions";
 import type { Budget } from "../types";
+
+import { BudgetHistoryPanel } from "./BudgetHistoryPanel";
 
 export interface ViewBudgetDialogProps {
     budget: Budget | null;
@@ -16,6 +23,8 @@ export interface ViewBudgetDialogProps {
     businessEntityName?: string;
     open: boolean;
     onOpenChange: (open: boolean) => void;
+    /** Phase B1: reload budgets after an undo or drift resolution. */
+    onChanged?: () => Promise<void> | void;
 }
 
 function formatPeriod(
@@ -62,6 +71,7 @@ export function ViewBudgetDialog({
     businessEntityName,
     open,
     onOpenChange,
+    onChanged,
 }: ViewBudgetDialogProps) {
     const formatMoney = useMoneyFormatter();
     const formatDate = useDateFormatter();
@@ -69,6 +79,9 @@ export function ViewBudgetDialog({
     if (!budget) {
         return null;
     }
+
+    // Phase B1: the values in force today.
+    const current = currentBudgetValues(budget, localToday());
 
     return (
         <Dialog
@@ -78,8 +91,13 @@ export function ViewBudgetDialog({
             <DialogContent
                 showCloseButton
                 className="
+                    flex
                     w-[680px]
                     max-w-[calc(100vw-48px)]
+                    max-h-[calc(100vh-48px)]
+                    flex-col
+                    gap-0
+                    overflow-hidden
                     rounded-[28px]
                     border border-slate-100
                     bg-white
@@ -97,7 +115,7 @@ export function ViewBudgetDialog({
                     </DialogDescription>
                 </DialogHeader>
 
-                <div className="border-t border-slate-100 px-7 py-6">
+                <div className="min-h-0 flex-1 overflow-y-auto border-t border-slate-100 px-7 py-6">
                     <div className="grid grid-cols-2 gap-x-8 gap-y-6">
                         <Detail
                             label="Budget Name"
@@ -121,6 +139,17 @@ export function ViewBudgetDialog({
                             }
                         />
 
+                        {budget.categoryId ? (
+                            <Detail
+                                label="Subcategories"
+                                value={
+                                    current.includeChildCategories
+                                        ? "Included"
+                                        : "Not included"
+                                }
+                            />
+                        ) : null}
+
                         <Detail
                             label="Business Entity"
                             value={
@@ -131,7 +160,7 @@ export function ViewBudgetDialog({
 
                         <Detail
                             label="Budget Amount"
-                            value={formatMoney(budget.amount)}
+                            value={formatMoney(current.amount)}
                         />
 
                         <Detail
@@ -150,8 +179,12 @@ export function ViewBudgetDialog({
                         />
 
                         <Detail
-                            label="Alert Threshold"
-                            value={`${budget.alertThreshold}%`}
+                            label={
+                                liveVersionsOf(budget).length > 1
+                                    ? "Current Alert Threshold"
+                                    : "Alert Threshold"
+                            }
+                            value={`${current.alertThreshold}%`}
                         />
 
                         <Detail
@@ -182,6 +215,19 @@ export function ViewBudgetDialog({
                             }
                         />
                     </div>
+
+                    {/* Phase B1: only once budget history exists. */}
+                    {budget.history && (
+                        <div className="mt-6 border-t border-slate-100 pt-5">
+                            <div className="mb-3 text-sm font-semibold text-slate-800">
+                                Version History
+                            </div>
+                            <BudgetHistoryPanel
+                                budget={budget}
+                                onChanged={onChanged}
+                            />
+                        </div>
+                    )}
                 </div>
             </DialogContent>
         </Dialog>

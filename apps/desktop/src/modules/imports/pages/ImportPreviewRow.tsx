@@ -1,7 +1,10 @@
-import { Fragment, memo, useMemo, useState } from "react";
+import { Fragment, memo, useCallback, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Wand2 } from "lucide-react";
 
-import type { NormalizedTransactionCandidate } from "@financeos/import-engine";
+import {
+    describeStatementCode,
+    type NormalizedTransactionCandidate,
+} from "@financeos/import-engine";
 
 import { signedTransactionAmount } from "@/core/formatting";
 import {
@@ -15,12 +18,14 @@ import {
     parseCorrectedAmount,
     type BalanceRowReview,
 } from "./importBalanceReview";
+import type { MemoLineState } from "./importMemoLines";
 import {
-    UNCATEGORIZED_OPTION_LABEL,
     UNCATEGORIZED_OPTION_VALUE,
     withRowCategory,
+    type ImportCategoryGroup,
     type ImportCategoryOption,
 } from "./importCategoryOptions";
+import { ImportCategoryPicker } from "./ImportCategoryPicker";
 
 // ---------------------------------------------------------------------
 // One row of the Import Preview table.
@@ -28,7 +33,9 @@ import {
 // Performance (see ImportsPage.perf.test.ts): the preview must stay
 // responsive at 5,000+ rows. Each row's Category <select> alone holds
 // every category option (~100+), so re-rendering all rows means
-// hundreds of thousands of elements. Hence:
+// hundreds of thousands of elements. (The Category column is now a
+// two-level picker whose list is built only while it is open - see
+// ImportCategoryPicker - but the rules below still apply.) Hence:
 // - React.memo: a row re-renders only when one of ITS props changes.
 //   Every prop is a primitive or a reference ImportsPage keeps stable
 //   (unchanged candidate objects are reused, handlers never change
@@ -118,6 +125,13 @@ export interface ImportPreviewRowProps {
     categories: readonly Category[];
     categoriesLoading: boolean;
     /**
+     * Every loaded category's picker group for the import's account (see
+     * resolveImportCategoryGroups) - places a row's current category that
+     * isn't one of its normal choices in its effective group. Optional:
+     * without it, such a category falls back to its own stored type.
+     */
+    categoryGroups?: ReadonlyMap<string, ImportCategoryGroup>;
+    /**
      * Payment Type master list (Settings -> Payment Types): the active
      * types offered by this row's Type select, and the full list (for the
      * label of an inactive value the row already has). Both are kept
@@ -147,6 +161,19 @@ export interface ImportPreviewRowProps {
     onBalanceAmountCommit?: (rowNumber: number, amount: number) => void;
     onBalanceSkipToggle?: (rowNumber: number) => void;
     /**
+     * Statement memo line (see importMemoLines.ts) - present ONLY for a
+     * row the statement's own legend marks as neither debit nor credit:
+     * "skipped" (the default) or "included" (explicitly, after the
+     * double-counting warning). undefined for every other row.
+     */
+    memoLine?: MemoLineState;
+    onMemoLineInclude?: (rowNumber: number) => void;
+    onMemoLineSkip?: (rowNumber: number) => void;
+    onMemoLineDirectionChange?: (
+        rowNumber: number,
+        direction: "income" | "expense" | ""
+    ) => void;
+    /**
      * Keyword of the Custom Import Rule applied to this row, if any -
      * shows the Custom Rule icon beside the Payee.
      */
@@ -172,6 +199,7 @@ function ImportPreviewRowComponent({
     directionCategoryOptions,
     categories,
     categoriesLoading,
+    categoryGroups,
     paymentTypeOptions,
     paymentTypes,
     onToggleSelfLearning,
@@ -184,6 +212,10 @@ function ImportPreviewRowComponent({
     onBalanceDirectionChange,
     onBalanceAmountCommit,
     onBalanceSkipToggle,
+    memoLine,
+    onMemoLineInclude,
+    onMemoLineSkip,
+    onMemoLineDirectionChange,
     customRuleKeyword,
     customRuleCategoryNotice,
 }: ImportPreviewRowProps) {
@@ -192,7 +224,8 @@ function ImportPreviewRowComponent({
     const [notesDraft, setNotesDraft] = useState<string | null>(null);
     const [amountDraft, setAmountDraft] = useState<string | null>(null);
 
-    const skipped = balanceReview?.status === "skipped";
+    const skipped =
+        balanceReview?.status === "skipped" || memoLine === "skipped";
 
     const categoryOptions = useMemo(
         () =>
@@ -200,14 +233,27 @@ function ImportPreviewRowComponent({
                 directionCategoryOptions,
                 candidate.categoryId,
                 categories,
-                categoriesLoading
+                categoriesLoading,
+                categoryGroups
             ),
         [
             directionCategoryOptions,
             candidate.categoryId,
             categories,
             categoriesLoading,
+            categoryGroups,
         ]
+    );
+
+    // The picker's onChange - same contract as the old <select>: a
+    // category id, or "" for No category.
+    const handleCategoryChange = useCallback(
+        (value: string) =>
+            onCategoryChange(
+                candidate.rowNumber,
+                value
+            ),
+        [onCategoryChange, candidate.rowNumber]
     );
 
     // Active Payment Types, plus this row's own value if that type is
@@ -389,12 +435,40 @@ function ImportPreviewRowComponent({
             >
                 {candidate.amount == null
                     ? "—"
-                    : formatAmount(
-                          signedTransactionAmount(
-                              candidate.amount,
-                              candidate.type
-                          )
-                      )}
+                    : memoLine && candidate.type === null
+                        ? // A memo line has no direction: shown unsigned,
+                          // never as an implied "+" credit.
+                          formatBalance(candidate.amount)
+                        : formatAmount(
+                              signedTransactionAmount(
+                                  candidate.amount,
+                                  candidate.type
+                              )
+                          )}
+
+                {memoLine === "included" && (
+                    <div className="mt-1.5 flex items-center justify-end">
+                        <select
+                            value={candidate.type ?? ""}
+                            onChange={event =>
+                                onMemoLineDirectionChange?.(
+                                    candidate.rowNumber,
+                                    event.target.value as
+                                        | "income"
+                                        | "expense"
+                                        | ""
+                                )
+                            }
+                            disabled={importing}
+                            aria-label="Income or Expense for this memo line"
+                            className="h-7 rounded-md border border-amber-300 bg-white px-1.5 text-xs font-medium text-slate-700 outline-none focus:border-amber-500 disabled:bg-slate-50"
+                        >
+                            <option value="">Choose…</option>
+                            <option value="income">Income</option>
+                            <option value="expense">Expense</option>
+                        </select>
+                    </div>
+                )}
 
                 {balanceReview && !skipped && (
                     <div className="mt-1.5 flex items-center justify-end gap-1.5">
@@ -470,30 +544,16 @@ function ImportPreviewRowComponent({
             </td>
 
             <td className="px-4 py-4 text-sm">
-                <select
+                <ImportCategoryPicker
                     value={
                         candidate.categoryId ?? UNCATEGORIZED_OPTION_VALUE
                     }
-                    onChange={event =>
-                        onCategoryChange(
-                            candidate.rowNumber,
-                            event.target.value
-                        )
-                    }
+                    options={categoryOptions}
+                    direction={candidate.type}
                     disabled={importing}
-                    aria-label="Category"
-                    className="h-8 w-40 rounded-lg border border-slate-200 bg-white px-2 text-sm text-slate-700 outline-none transition focus:border-slate-400 disabled:bg-slate-50"
-                >
-                    <option value={UNCATEGORIZED_OPTION_VALUE}>
-                        {UNCATEGORIZED_OPTION_LABEL}
-                    </option>
-
-                    {categoryOptions.map(option => (
-                        <option key={option.id} value={option.id}>
-                            {option.name}
-                        </option>
-                    ))}
-                </select>
+                    categoriesLoading={categoriesLoading}
+                    onChange={handleCategoryChange}
+                />
 
                 {customRuleCategoryNotice && (
                     <p
@@ -526,20 +586,161 @@ function ImportPreviewRowComponent({
         </tr>
     );
 
-    if (!balanceReview) {
+    if (!balanceReview && !memoLine) {
         return mainRow;
     }
 
     return (
         <Fragment>
             {mainRow}
-            <BalanceReviewLine
-                review={balanceReview}
-                rowNumber={candidate.rowNumber}
-                importing={importing}
-                onSkipToggle={onBalanceSkipToggle}
-            />
+            {balanceReview && (
+                <BalanceReviewLine
+                    review={balanceReview}
+                    rowNumber={candidate.rowNumber}
+                    importing={importing}
+                    onSkipToggle={onBalanceSkipToggle}
+                />
+            )}
+            {memoLine && (
+                <MemoLineReviewLine
+                    state={memoLine}
+                    candidate={candidate}
+                    importing={importing}
+                    onInclude={onMemoLineInclude}
+                    onSkip={onMemoLineSkip}
+                />
+            )}
         </Fragment>
+    );
+}
+
+// The explanation line under a statement memo line. Skipped by default;
+// "Include row" first shows the double-counting warning, and only
+// "Include anyway" there actually includes it.
+function MemoLineReviewLine({
+    state,
+    candidate,
+    importing,
+    onInclude,
+    onSkip,
+}: {
+    state: MemoLineState;
+    candidate: NormalizedTransactionCandidate;
+    importing: boolean;
+    onInclude?: (rowNumber: number) => void;
+    onSkip?: (rowNumber: number) => void;
+}) {
+    const [confirming, setConfirming] = useState(false);
+
+    const code = candidate.statementCode
+        ? describeStatementCode(candidate.statementCode)
+        : "a memo code";
+
+    const included = state === "included";
+
+    // What the statement says about the row: a code its legend defines as
+    // neither debit nor credit, or no code at all (an uncoded line).
+    const nature = candidate.statementCode?.uncoded
+        ? "The statement prints no Debit/Credit code for this row, although its legend codes every posting - it may be an internal or informational entry, not a debit or credit."
+        : `The statement marks this row with ${code}: not a debit or credit, and not part of the statement balance.`;
+
+    const tone = included || confirming
+        ? "border-amber-200 bg-amber-50 text-amber-800"
+        : "border-slate-200 bg-slate-50 text-slate-600";
+
+    return (
+        <tr data-memo-line={confirming ? "confirming" : state}>
+            <td colSpan={8} className="px-4 pb-3 pt-0">
+                <div
+                    role={included || confirming ? "alert" : "status"}
+                    className={`flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border px-3 py-2 text-xs ${tone}`}
+                >
+                    <span className="inline-flex items-start gap-1.5">
+                        <AlertTriangle size={14} className="mt-px shrink-0" />
+                        <span>
+                            {included ? (
+                                <>
+                                    <span className="font-semibold">
+                                        {candidate.statementCode?.uncoded
+                                            ? "Uncoded line included manually."
+                                            : "Memo line included manually."}
+                                    </span>{" "}
+                                    {nature} Importing it may double-count the
+                                    original transaction. Choose Income or
+                                    Expense, or skip it again.
+                                </>
+                            ) : confirming ? (
+                                <>
+                                    <span className="font-semibold">
+                                        {candidate.statementCode?.uncoded
+                                            ? "Include this uncoded line?"
+                                            : "Include this memo line?"}
+                                    </span>{" "}
+                                    It will create a transaction for an amount
+                                    the statement does not add to the
+                                    balance, which may double-count the original
+                                    transaction. You will need to choose Income
+                                    or Expense.
+                                </>
+                            ) : (
+                                <>
+                                    <span className="font-semibold">
+                                        {candidate.statementCode?.uncoded
+                                            ? "Skipped - uncoded statement line."
+                                            : "Skipped - statement memo line."}
+                                    </span>{" "}
+                                    {nature} It will not be imported.
+                                </>
+                            )}
+                        </span>
+                    </span>
+
+                    <span className="ml-auto inline-flex gap-2">
+                        {included ? (
+                            <button
+                                type="button"
+                                onClick={() => onSkip?.(candidate.rowNumber)}
+                                disabled={importing}
+                                className="rounded-md border border-current px-2 py-0.5 font-semibold transition hover:bg-white/60 disabled:opacity-50"
+                            >
+                                Skip row
+                            </button>
+                        ) : confirming ? (
+                            <>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setConfirming(false);
+                                        onInclude?.(candidate.rowNumber);
+                                    }}
+                                    disabled={importing}
+                                    className="rounded-md border border-current px-2 py-0.5 font-semibold transition hover:bg-white/60 disabled:opacity-50"
+                                >
+                                    Include anyway
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setConfirming(false)}
+                                    disabled={importing}
+                                    className="rounded-md px-2 py-0.5 font-semibold transition hover:bg-white/60 disabled:opacity-50"
+                                >
+                                    Cancel
+                                </button>
+                            </>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={() => setConfirming(true)}
+                                disabled={importing}
+                                className="rounded-md border border-current px-2 py-0.5 font-semibold transition hover:bg-white/60 disabled:opacity-50"
+                            >
+                                Include row…
+                            </button>
+                        )}
+                    </span>
+                </div>
+            </td>
+        </tr>
     );
 }
 

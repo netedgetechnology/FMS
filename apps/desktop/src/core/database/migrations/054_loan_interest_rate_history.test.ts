@@ -38,9 +38,11 @@ const insert = (db: DatabaseSync, values: Record<string, unknown>) => {
 };
 
 describe("migration 054 - Loan Interest Rate History", () => {
-    it("is registered once, as the last migration (activated 2026-11-13)", () => {
+    it("is registered once, in order (activated 2026-11-13; 055 Budget child categories follows it)", () => {
         expect(migrations.filter(item => item.version === migration.version)).toEqual([migration]);
-        expect(migrations[migrations.length - 1]).toBe(migration);
+        const index = migrations.indexOf(migration);
+        expect(migrations[index - 1]!.version).toBeLessThan(migration.version);
+        expect(migrations[index + 1]?.version).toBe(55);
         expect(migrations.filter(item => item.version < migration.version).every(item => item !== migration)).toBe(true);
     });
 

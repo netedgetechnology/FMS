@@ -6,44 +6,32 @@ import {
 
 import type { Budget } from "../types";
 
-// Phase 1 monthly-budget contract: a budget applies to a calendar month
-// when that month's [firstDay, lastDay] window overlaps the budget's
-// own [startDate, endDate] range. A null/blank endDate means open-ended
-// - so a MONTHLY budget recurs for its start month and every month
-// after, which is exactly the "startDate in September applies to
-// September and onward" rule. QUARTERLY/YEARLY/CUSTOM are deliberately
-// NOT redesigned here; they fall through the same overlap check, which
-// is the calendar-month generalization of the applicability test the
-// Dashboard aggregate (DashboardService.getSummary) already uses.
+import {
+    budgetCoversSpan,
+    type BudgetPeriodShape,
+} from "./budgetRecurrence";
+
+export { toLedgerDate } from "./budgetRecurrence";
+
+// A budget applies to a calendar month when one of its periods overlaps
+// that month (Phase A3, D4 - see budgetRecurrence.ts). For a MONTHLY
+// budget that is the Phase 1 rule: its start month and every month
+// after, up to its end month. A QUARTERLY / YEARLY budget applies to
+// every month of each of its periods - a period is never split, so its
+// last period stays visible in all of its months even when endDate
+// falls inside it. A CUSTOM budget applies to the months its exact
+// [startDate, endDate] range overlaps.
 //
 // Lives in the service layer (not the page) so both BudgetsPage and the
-// Phase 2 spending engine can share exactly one applicability rule.
+// spending engine share exactly one applicability rule.
 export function budgetAppliesToMonth(
-    budget: Pick<Budget, "startDate" | "endDate">,
+    budget: BudgetPeriodShape,
     month: Date
 ): boolean {
-    const monthStart = toISODateString(
-        startOfMonth(month)
-    );
-
-    const monthEnd = toISODateString(
-        endOfMonth(month)
-    );
-
-    // Budget starts after the selected month has ended.
-    if (budget.startDate > monthEnd) {
-        return false;
-    }
-
-    // Budget already ended before the selected month began.
-    if (
-        budget.endDate &&
-        budget.endDate < monthStart
-    ) {
-        return false;
-    }
-
-    return true;
+    return budgetCoversSpan(budget, {
+        start: toISODateString(startOfMonth(month)),
+        end: toISODateString(endOfMonth(month)),
+    });
 }
 
 // The budgets applicable to a given calendar month, preserving the
@@ -131,25 +119,14 @@ export function yearBounds(year: number): {
     return monthRangeBounds(yearMonthRange(year));
 }
 
-// A budget applies to a month range when its [startDate, endDate] range
-// overlaps the span - the same overlap test budgetAppliesToMonth uses,
-// over a multi-month window. Equivalently: it applies to at least one
-// month of the span.
+// A budget applies to a month range when one of its periods overlaps
+// the span - the same rule as budgetAppliesToMonth, over a multi-month
+// window. Equivalently: it applies to at least one month of the span.
 export function budgetAppliesToMonthRange(
-    budget: Pick<Budget, "startDate" | "endDate">,
+    budget: BudgetPeriodShape,
     range: BudgetMonthRange
 ): boolean {
-    const { start, end } = monthRangeBounds(range);
-
-    if (budget.startDate > end) {
-        return false;
-    }
-
-    if (budget.endDate && budget.endDate < start) {
-        return false;
-    }
-
-    return true;
+    return budgetCoversSpan(budget, monthRangeBounds(range));
 }
 
 export function selectBudgetsForMonthRange(
@@ -163,7 +140,7 @@ export function selectBudgetsForMonthRange(
 
 // Year view applicability: the January - December month range.
 export function budgetAppliesToYear(
-    budget: Pick<Budget, "startDate" | "endDate">,
+    budget: BudgetPeriodShape,
     year: number
 ): boolean {
     return budgetAppliesToMonthRange(

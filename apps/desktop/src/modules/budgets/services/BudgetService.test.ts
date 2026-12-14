@@ -184,6 +184,32 @@ function createService(options: {
                 }
             },
             async delete() {},
+            // Phase A3 (D6): the category hierarchy, from the same fake
+            // categories the category repository serves.
+            async getCreditCardAccountIds() {
+                return [];
+            },
+            async getCategoryParentLinks() {
+                return [...categoriesById.values()].map(cat => ({
+                    id: cat.id,
+                    parentId: cat.parentId,
+                }));
+            },
+        },
+    });
+
+    // Phase B1: no history tables here - the pre-B1 paths under test.
+    Object.defineProperty(service, "historyRepository", {
+        value: {
+            async isAvailable() {
+                return false;
+            },
+            async getStates() {
+                return new Map();
+            },
+            async getHistory() {
+                return { changes: [], versions: [] };
+            },
         },
     });
 

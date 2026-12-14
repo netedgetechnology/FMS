@@ -5,4 +5,8 @@ export * from "./ViewBudgetDialog";
 export * from "./DeleteBudgetDialog";
 export * from "./BudgetTable";
 export * from "./BudgetMonthReport";
+export * from "./BudgetNoBudgetsOverview";
 export * from "./BudgetPeriodControls";
+export * from "./BudgetAlertsBell";
+export * from "./BudgetComparisonDialog";
+export * from "./BudgetTrendsDialog";

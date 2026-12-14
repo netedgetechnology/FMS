@@ -116,6 +116,14 @@ export const transactionSchema = z.object({
         ])
             .nullable()
             .optional(),
+
+    // Budgets Phase A4 (D7): on an Income transaction, the original
+    // expense it refunds. undefined - not loaded / unchanged; null - not
+    // a refund. Checked by TransactionService when saved.
+    refundOfTransactionId:
+        z.string()
+            .nullable()
+            .optional(),
 });
 
 export type TransactionFormInput =

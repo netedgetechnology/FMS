@@ -1,5 +1,6 @@
 import {
     useEffect,
+    useMemo,
     useRef,
     useState,
 } from "react";
@@ -22,6 +23,8 @@ import { BudgetOverviewCard } from "./components/widgets/BudgetOverviewCard";
 import { GoalsProgressCard } from "./components/widgets/GoalsProgressCard";
 import { UpcomingEMICard } from "./components/widgets/UpcomingEMICard";
 import { InvestmentSummaryCard } from "./components/widgets/InvestmentSummaryCard";
+import { FinancialCommitmentsOverview } from "./components/commitments/FinancialCommitmentsOverview";
+import { dashboardRangeKey } from "./components/charts/cardPeriod";
 
 import {
     DashboardService,
@@ -30,7 +33,10 @@ import {
     resolveDashboardRangeSelection,
     type DashboardRangeSelection,
 } from "./services";
-import { useMoneyFormatter } from "@/core/formatting";
+import {
+    useDisplaySettings,
+    useMoneyFormatter,
+} from "@/core/formatting";
 import { LatestRequestGuard } from "@/core/async/LatestRequestGuard";
 import type { DashboardSummary } from "./types";
 
@@ -109,6 +115,7 @@ function BankAndCashOnHandCard({
 
 function TopSpendingCategoriesCard({
     data,
+    loading,
     formatMoney,
 }: {
     data: {
@@ -116,10 +123,18 @@ function TopSpendingCategoriesCard({
         amount: number;
         percentage: number;
     }[];
+    /** The selected range is still loading - dim, never shown as current. */
+    loading: boolean;
     formatMoney: (value: number) => string;
 }) {
     return (
-        <div className="h-full rounded-[20px] border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)]">
+        <div
+            className={`h-full rounded-[20px] border border-slate-200/80 bg-white p-5 shadow-[0_4px_20px_rgba(15,23,42,0.05)] transition-opacity ${
+                loading ? "opacity-60" : ""
+            }`}
+            aria-busy={loading}
+            data-testid="top-spending-card"
+        >
 
             <div className="mb-5">
                 <h2 className="text-[20px] font-semibold text-slate-900">
@@ -176,6 +191,10 @@ function TopSpendingCategoriesCard({
 export default function Dashboard() {
     const formatMoney = useMoneyFormatter();
 
+    // The app's configured default currency - passed to the budget
+    // overview so it picks the same primary currency as the Budgets page.
+    const { defaultCurrency } = useDisplaySettings();
+
     const [rangeSelection, setRangeSelection] =
         useState<DashboardRangeSelection>(
             DEFAULT_DASHBOARD_RANGE_SELECTION
@@ -198,6 +217,15 @@ export default function Dashboard() {
     // resolved - see LatestRequestGuard.
     const requestGuard = useRef(new LatestRequestGuard());
 
+    // The ONE start/end every period-dependent figure uses: resolved once
+    // per selection, so the summary load and the cards' range key can
+    // never disagree.
+    const range = useMemo(
+        () => resolveDashboardRangeSelection(rangeSelection),
+        [rangeSelection]
+    );
+    const rangeKey = dashboardRangeKey(range);
+
     useEffect(() => {
         let mounted = true;
         const requestId = requestGuard.current.start();
@@ -213,9 +241,11 @@ export default function Dashboard() {
 
                     const data =
                         await service.getSummary(
-                            resolveDashboardRangeSelection(
-                                rangeSelection
-                            )
+                            range,
+                            {
+                                defaultCurrencyCode:
+                                    defaultCurrency,
+                            }
                         );
 
                     if (
@@ -238,6 +268,9 @@ export default function Dashboard() {
                             requestId
                         )
                     ) {
+                        // Never leave the previous range's figures on
+                        // screen under the new range.
+                        setSummary(null);
                         setError(
                             err instanceof Error
                                 ? err.message
@@ -261,7 +294,7 @@ export default function Dashboard() {
         return () => {
             mounted = false;
         };
-    }, [rangeSelection]);
+    }, [rangeKey, defaultCurrency]);
 
     const dashboardSummary =
         summary ?? {
@@ -307,6 +340,10 @@ export default function Dashboard() {
         dashboardSummary.balanceAsOf
     );
 
+    // After a failed load there are no figures for this range: "—", not 0.
+    const showMoney = (value: number) =>
+        error && !summary ? "—" : formatMoney(value);
+
     return (
         <div className="min-h-full bg-slate-50">
 
@@ -331,7 +368,7 @@ export default function Dashboard() {
                         bankBalance={dashboardSummary.bankBalance}
                         cashOnHand={dashboardSummary.cashOnHand}
                         asOfLabel={balanceAsOfLabel}
-                        formatMoney={formatMoney}
+                        formatMoney={showMoney}
                     />
 
                     <DashboardStatCard
@@ -339,7 +376,7 @@ export default function Dashboard() {
                         value={
                             loading
                                 ? "Loading..."
-                                : formatMoney(dashboardSummary.income)
+                                : showMoney(dashboardSummary.income)
                         }
                         change={null}
                         positive
@@ -353,7 +390,7 @@ export default function Dashboard() {
                         value={
                             loading
                                 ? "Loading..."
-                                : formatMoney(dashboardSummary.expenses)
+                                : showMoney(dashboardSummary.expenses)
                         }
                         change={null}
                         positive={false}
@@ -367,7 +404,7 @@ export default function Dashboard() {
                         value={
                             loading
                                 ? "Loading..."
-                                : formatMoney(dashboardSummary.netWorth)
+                                : showMoney(dashboardSummary.netWorth)
                         }
                         caption={balanceAsOfLabel}
                         change={null}
@@ -382,9 +419,11 @@ export default function Dashboard() {
                         value={
                             loading
                                 ? "Loading..."
-                                : `${dashboardSummary.savingsRate.toFixed(
-                                      1
-                                  )}%`
+                                : error && !summary
+                                  ? "—"
+                                  : `${dashboardSummary.savingsRate.toFixed(
+                                        1
+                                    )}%`
                         }
                         change={null}
                         positive
@@ -400,12 +439,16 @@ export default function Dashboard() {
                     <div className="xl:col-span-5">
                         <CashFlowCard
                         data={dashboardSummary.cashFlow}
+                        loading={loading}
+                        rangeKey={rangeKey}
                     />
                     </div>
 
                     <div className="xl:col-span-4">
                         <ExpenseBreakdownCard
                         data={dashboardSummary.expenseBreakdown}
+                        loading={loading}
+                        rangeKey={rangeKey}
                     />
                     </div>
 
@@ -428,6 +471,7 @@ export default function Dashboard() {
                     <div className="xl:col-span-3">
                         <TopSpendingCategoriesCard
                             data={dashboardSummary.topSpendingCategories}
+                            loading={loading}
                             formatMoney={formatMoney}
                         />
                     </div>
@@ -461,6 +505,10 @@ export default function Dashboard() {
                     </div>
 
                 </section>
+
+                {/* Financial Commitments Overview: always the LAST Dashboard
+                    section, after every existing card and chart. */}
+                <FinancialCommitmentsOverview />
 
             </div>
 

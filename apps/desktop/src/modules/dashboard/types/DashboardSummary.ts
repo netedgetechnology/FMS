@@ -102,6 +102,7 @@ export interface DashboardSummary {
         title: string;
         lender: string;
         amount: number;
+        /** The stored calendar date, YYYY-MM-DD - formatted for display only by the card. */
         dueDate: string;
         /** Days until due - unchanged meaning; 0 for an overdue row (see daysOverdue instead). */
         dueIn: number;
@@ -109,6 +110,10 @@ export interface DashboardSummary {
         isOverdue: boolean;
         /** Whole calendar days past due; 0 when not overdue. */
         daysOverdue: number;
+        /** The schedule row's stored payment status (only unpaid rows are listed). */
+        status: "UPCOMING" | "PARTIAL";
+        /** Unpaid instalment from a month before the current one (always overdue). */
+        fromEarlierMonth: boolean;
         progress: number;
         type: "home" | "car" | "card" | "other";
     }[];

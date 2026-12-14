@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
     FinancialGoalForm,
@@ -26,6 +26,14 @@ export function EditFinancialGoalDialog({
 }: EditFinancialGoalDialogProps) {
     const [submitting, setSubmitting] =
         useState(false);
+    const [saveError, setSaveError] = useState<
+        string | null
+    >(null);
+
+    // A previous goal's save error must not show on the next one.
+    useEffect(() => {
+        setSaveError(null);
+    }, [open, goal?.id]);
 
     if (!open || !goal) {
         return null;
@@ -46,10 +54,21 @@ export function EditFinancialGoalDialog({
         }
 
         setSubmitting(true);
+        setSaveError(null);
 
         try {
             await onUpdate(request);
             onClose();
+        } catch (error) {
+            // Keep the dialog (and the user's edits) open and say why.
+            // Tauri/database errors usually arrive as plain strings.
+            setSaveError(
+                error instanceof Error && error.message
+                    ? error.message
+                    : typeof error === "string" && error.trim()
+                      ? error
+                      : "The goal could not be saved. Please try again."
+            );
         } finally {
             setSubmitting(false);
         }
@@ -91,6 +110,15 @@ export function EditFinancialGoalDialog({
                 </div>
 
                 <div className="min-h-0 flex-1 overflow-y-auto p-6">
+                    {saveError && (
+                        <p
+                            role="alert"
+                            className="mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+                        >
+                            Couldn't save changes: {saveError}
+                        </p>
+                    )}
+
                     <FinancialGoalForm
                         initialGoal={goal}
                         onSubmit={handleSubmit}

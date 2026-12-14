@@ -507,6 +507,7 @@ mod tests {
             "UPDATE", "DROP", "ALTER", "transactions", "accounts",
             "business_entities", "financial_plans", "goals",
             "investments", "loans", "budgets", "categories",
+            "budget_changes", "budget_versions",
             "institutions", "currencies",
         ] {
             assert!(

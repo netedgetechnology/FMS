@@ -46,7 +46,7 @@ vi.mock(
 import { FinancialPlanRepository } from "./FinancialPlanRepository";
 import type { FinancialPlan } from "../types";
 
-function schema(): string {
+function schema(withOwnership = true): string {
     return `
         CREATE TABLE financial_plans (
             id TEXT PRIMARY KEY,
@@ -59,7 +59,13 @@ function schema(): string {
             end_date TEXT,
             currency_id TEXT NOT NULL,
             target_amount REAL,
-            goal_id TEXT,
+            goal_id TEXT,${
+                withOwnership
+                    ? `
+            finance_type TEXT,
+            business_entity_id TEXT,`
+                    : ""
+            }
             notes TEXT,
             status TEXT NOT NULL DEFAULT 'ACTIVE',
             created_at TEXT NOT NULL,
@@ -84,6 +90,8 @@ function plan(
         currencyId: "INR",
         targetAmount: 5000000,
         goalId: null,
+        financeType: null,
+        businessEntityId: null,
         notes: null,
         status: "ACTIVE",
         createdAt: "2026-09-01T00:00:00.000Z",
@@ -158,6 +166,8 @@ describe("FinancialPlanRepository", () => {
             currencyId: "INR",
             targetAmount: 9000000,
             goalId: "goal-7",
+            financeType: "PERSONAL",
+            businessEntityId: null,
             notes: null,
             status: "ACTIVE",
         });
@@ -170,5 +180,88 @@ describe("FinancialPlanRepository", () => {
             goalId: "goal-7",
             targetAmount: 9000000,
         });
+    });
+});
+
+describe("FinancialPlanRepository - ownership (migration 058)", () => {
+    afterEach(() => {
+        db.close();
+    });
+
+    function updateRequest(overrides: Record<string, unknown> = {}) {
+        return {
+            id: "p-1",
+            name: "Existing",
+            planType: "ACCUMULATION" as const,
+            planCategory: "CORE_PERSONAL_FINANCE",
+            planSubcategory: "SAVINGS",
+            periodType: "MONTHLY" as const,
+            startDate: "2026-09-01",
+            endDate: null,
+            currencyId: "INR",
+            targetAmount: 5000000,
+            goalId: null,
+            financeType: null,
+            businessEntityId: null,
+            notes: null,
+            status: "ARCHIVED" as const,
+            ...overrides,
+        };
+    }
+
+    it("round-trips finance_type + business_entity_id", async () => {
+        db = new DatabaseSync(":memory:");
+        db.exec(schema());
+        const repo = new FinancialPlanRepository();
+
+        await repo.create(plan({ id: "p-b", financeType: "BUSINESS", businessEntityId: "ent-1" }));
+        await repo.create(plan({ id: "p-p", financeType: "PERSONAL" }));
+
+        expect(await repo.getById("p-b")).toMatchObject({ financeType: "BUSINESS", businessEntityId: "ent-1" });
+        expect(await repo.getById("p-p")).toMatchObject({ financeType: "PERSONAL", businessEntityId: null });
+    });
+
+    it("setOwnership writes ONLY the two ownership columns", async () => {
+        db = new DatabaseSync(":memory:");
+        db.exec(schema());
+        const repo = new FinancialPlanRepository();
+        await repo.create(plan({ id: "p-1", goalId: "goal-9", targetAmount: 777, notes: "keep" }));
+        const before = db.prepare("SELECT * FROM financial_plans WHERE id = 'p-1'").get() as Record<string, unknown>;
+
+        await repo.setOwnership("p-1", { financeType: "BUSINESS", businessEntityId: "ent-1" });
+
+        const after = db.prepare("SELECT * FROM financial_plans WHERE id = 'p-1'").get() as Record<string, unknown>;
+        const changed = Object.keys(after).filter(key => after[key] !== before[key]).sort();
+        expect(changed).toEqual(["business_entity_id", "finance_type", "updated_at"]);
+    });
+
+    it("on a database WITHOUT migration 058 every plan reads as Unclassified", async () => {
+        db = new DatabaseSync(":memory:");
+        db.exec(schema(false));
+        db.exec(`INSERT INTO financial_plans (id, name, plan_type, start_date, currency_id, created_at, updated_at)
+                 VALUES ('legacy', 'Legacy', 'DEBT_PAYOFF', '2026-12-11', 'INR', 'x', 'x')`);
+        const repo = new FinancialPlanRepository();
+
+        expect(await repo.hasOwnershipColumns()).toBe(false);
+        const all = await repo.getAll();
+        expect(all).toHaveLength(1);
+        expect(all[0]).toMatchObject({ id: "legacy", financeType: null, businessEntityId: null });
+    });
+
+    it("without migration 058, ownership writes are refused but an Unclassified update (archive) still works", async () => {
+        db = new DatabaseSync(":memory:");
+        db.exec(schema(false));
+        db.exec(`INSERT INTO financial_plans (id, name, plan_type, start_date, currency_id, target_amount, created_at, updated_at)
+                 VALUES ('p-1', 'Existing', 'ACCUMULATION', '2026-09-01', 'INR', 5000000, 'x', 'x')`);
+        const repo = new FinancialPlanRepository();
+
+        await expect(repo.create(plan({ id: "new", financeType: "PERSONAL" }))).rejects.toThrow(/migration 058/);
+        await expect(repo.setOwnership("p-1", { financeType: "PERSONAL", businessEntityId: null })).rejects.toThrow(
+            /migration 058/
+        );
+        await expect(repo.update(updateRequest({ financeType: "PERSONAL" }))).rejects.toThrow(/migration 058/);
+
+        await repo.update(updateRequest());
+        expect(await repo.getById("p-1")).toMatchObject({ status: "ARCHIVED", financeType: null });
     });
 });

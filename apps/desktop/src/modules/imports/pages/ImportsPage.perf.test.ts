@@ -394,8 +394,15 @@ describe("typing never touches the page (row-local drafts)", () => {
 
         const html = one(base[4999]);
 
-        // One row = one Category select's options + the Type select's.
+        // One row = only the Payment Type select's options: the Category
+        // column is a two-level picker whose list is built only while it
+        // is open (see ImportCategoryPicker), so a closed row renders no
+        // category entries at all - whatever the number of categories.
         expect(html.match(/<option/g)?.length).toBeLessThan(200);
+        expect(html.match(/<option/g)?.length).toBe(
+            SEEDED_ACTIVE_PAYMENT_TYPE_OPTIONS.length + 1
+        );
+        expect(html).not.toContain('role="option"');
         expect(html).toContain('aria-label="Category"');
         expect(html).toContain("-₹5,099.00");
     });

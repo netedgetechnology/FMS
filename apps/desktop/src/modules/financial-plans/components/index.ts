@@ -8,3 +8,5 @@ export * from "./ViewFinancialPlanDialog";
 export * from "./PlanComponentForm";
 export * from "./ManagePlanComponentsDialog";
 export * from "./DeletePlanComponentDialog";
+export * from "./AssignPlanOwnershipDialog";
+export * from "./planOwnershipForm";

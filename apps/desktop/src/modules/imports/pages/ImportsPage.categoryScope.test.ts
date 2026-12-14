@@ -93,11 +93,17 @@ function renderRow(candidate: NormalizedTransactionCandidate, scope: BaseFinance
             }))));
 }
 
-// The row's Category <select> markup.
+// The row's Category picker trigger markup (the closed two-level picker -
+// see ImportCategoryPicker; its list is only built while open). It shows
+// the row's current value: the category name, "(unavailable)", or No
+// category.
 function categorySelect(html: string): string {
     const label = html.indexOf('aria-label="Category"');
-    return html.slice(html.lastIndexOf("<select", label), html.indexOf("</select>", label) + "</select>".length);
+    return html.slice(html.lastIndexOf("<button", label), html.indexOf("</button>", label) + "</button>".length);
 }
+
+// The trigger's shown value.
+const shownValue = (label: string) => `>${label}</span>`;
 
 // A learned rule store holding one category for the row's key.
 function storeWith(candidate: NormalizedTransactionCandidate, categoryId: string): TransactionPatternRuleStore {
@@ -113,11 +119,11 @@ function storeWith(candidate: NormalizedTransactionCandidate, categoryId: string
 }
 
 describe("no scope selected (scope is optional)", () => {
-    it("a row with no category defaults to Uncategorized, and the dropdown is enabled", () => {
+    it("a row with no category defaults to No category, and the picker is enabled", () => {
         const select = categorySelect(renderRow(row(2), null));
 
-        expect(select).not.toMatch(/<select[^>]*\sdisabled=""/);
-        expect(select).toContain(`<option value="" selected="">${UNCATEGORIZED_OPTION_LABEL}</option>`);
+        expect(select).not.toMatch(/<button[^>]*\sdisabled=""/);
+        expect(select).toContain(shownValue(UNCATEGORIZED_OPTION_LABEL));
     });
 
     it("offers every active category the existing rules allow - no scope filtering", () => {
@@ -127,7 +133,7 @@ describe("no scope selected (scope is optional)", () => {
     it("an already-applied (learned) category is shown by name and kept", () => {
         const select = categorySelect(renderRow(row(2, { categoryId: "cat-hosting" }), null));
 
-        expect(select).toContain('<option value="cat-hosting" selected="">Hosting</option>');
+        expect(select).toContain(shownValue("Hosting"));
         expect(select).not.toContain("(unavailable)");
     });
 
@@ -151,11 +157,11 @@ describe("scope filtering (existing finance_scope data)", () => {
         }
     });
 
-    it("Uncategorized is always available, and the dropdown is enabled once a scope is chosen", () => {
+    it("No category is always available, and the picker is enabled once a scope is chosen", () => {
         for (const scope of ["PERSONAL", "BUSINESS"] as const) {
             const select = categorySelect(renderRow(row(2), scope));
-            expect(select).not.toMatch(/<select[^>]*\sdisabled=""/);
-            expect(select).toContain(`<option value="" selected="">${UNCATEGORIZED_OPTION_LABEL}</option>`);
+            expect(select).not.toMatch(/<button[^>]*\sdisabled=""/);
+            expect(select).toContain(shownValue(UNCATEGORIZED_OPTION_LABEL));
         }
     });
 
@@ -175,7 +181,7 @@ describe("learned categories respect the selected scope", () => {
 
         expect(candidates[0].categoryId).toBe("cat-groceries");
         expect(withRowCategory(options("PERSONAL"), candidates[0].categoryId, categories, false)
-            .find(o => o.id === "cat-groceries")).toEqual({ id: "cat-groceries", name: "Groceries", unavailable: false });
+            .find(o => o.id === "cat-groceries")).toEqual({ id: "cat-groceries", name: "Groceries", unavailable: false, group: "expense" });
         expect(rowsWithCategoryOutsideScope(candidates, categories, "PERSONAL")).toEqual([]);
     });
 
@@ -194,7 +200,7 @@ describe("learned categories respect the selected scope", () => {
         const { candidates } = await enrichCandidatesWithLearnedRulesDetailed("acct", [base], storeWith(base, "cat-hosting"));
 
         const select = categorySelect(renderRow(candidates[0], "PERSONAL"));
-        expect(select).toContain('<option value="cat-hosting" selected="">Hosting (unavailable)</option>');
+        expect(select).toContain(shownValue("Hosting (unavailable)"));
         expect(candidates[0].categoryId).toBe("cat-hosting");
         expect(rowsWithCategoryOutsideScope(candidates, categories, "PERSONAL")).toEqual([2]);
     });
@@ -212,12 +218,12 @@ describe("changing the scope never silently changes a selected category", () => 
         const overrides = applyCategoryToMatchingRows(base, createEmptyPreviewOverrides(), 2, "cat-hosting");
         const finals = applyPreviewOverrides(base, overrides);
 
-        expect(categorySelect(renderRow(finals[0], "BUSINESS"))).toContain('<option value="cat-hosting" selected="">Hosting</option>');
+        expect(categorySelect(renderRow(finals[0], "BUSINESS"))).toContain(shownValue("Hosting"));
 
         // Switch to Personal: the overrides/candidates are untouched.
         const afterSwitch = applyPreviewOverrides(base, overrides);
         expect(afterSwitch[0].categoryId).toBe("cat-hosting");
-        expect(categorySelect(renderRow(afterSwitch[0], "PERSONAL"))).toContain('<option value="cat-hosting" selected="">Hosting (unavailable)</option>');
+        expect(categorySelect(renderRow(afterSwitch[0], "PERSONAL"))).toContain(shownValue("Hosting (unavailable)"));
         // Row 3 shares row 2's narration pattern, so it received the
         // category by latest-edit propagation - both stay as chosen.
         expect(afterSwitch[1].categoryId).toBe("cat-hosting");
@@ -330,8 +336,8 @@ describe("Show N Affected Rows (affected-only preview filter)", () => {
         const [first] = view(scenario(), createEmptyPreviewOverrides(), "BUSINESS", true).visible;
         const select = categorySelect(renderRow(first, "BUSINESS"));
 
-        expect(select).not.toMatch(/<select[^>]*\sdisabled=""/);
-        expect(select).toContain('<option value="cat-groceries" selected="">Groceries (unavailable)</option>');
+        expect(select).not.toMatch(/<button[^>]*\sdisabled=""/);
+        expect(select).toContain(shownValue("Groceries (unavailable)"));
     });
 
     it("correcting a row (to a Business category or Uncategorized) removes it from the view and updates the count", () => {

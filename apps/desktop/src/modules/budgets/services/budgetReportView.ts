@@ -75,10 +75,55 @@ export interface BudgetReportRow {
     percentageUsed: number;
     overBudget: boolean;
     status: BudgetStatusDescriptor;
+    /**
+     * Active / Inactive (Phase A2). Inactive rows are shown for reference
+     * and are excluded from every total.
+     */
+    isActive: boolean;
+    /** Phase A3 (D4) - the whole periods the line measures. */
+    periodType: string;
+    periodStart: string;
+    periodEnd: string | null;
+    periodCount: number;
+    /** Phase A3 (D6) - the line also counts the category's subcategories. */
+    includeChildCategories: boolean;
+    /** Phase A3 (D5) - the budget's business entity id (null: Personal Finance). */
+    businessEntityId: string | null;
+    /**
+     * The entity's display name: PERSONAL_FINANCE_LABEL for no entity,
+     * UNKNOWN_ENTITY_LABEL for one that no longer resolves. null when the
+     * caller passed no entity names (e.g. the Dashboard card).
+     */
+    businessEntityLabel: string | null;
 }
 
 export const OVERALL_BUDGET_LABEL = "All categories";
 export const UNKNOWN_CATEGORY_LABEL = "Unknown category";
+/** A budget with no business entity - the same wording as the Budget form. */
+export const PERSONAL_FINANCE_LABEL = "Personal Finance";
+/** An entity id that no longer resolves (deleted / hidden entity). */
+export const UNKNOWN_ENTITY_LABEL = "Unknown entity";
+/** Appended to a category label when the budget includes subcategories. */
+export const INCLUDES_SUBCATEGORIES_LABEL = "incl. subcategories";
+
+/**
+ * The label for a budget's business entity (Phase A3, D5): its name,
+ * "Personal Finance" for none, or "Unknown entity" when the id no
+ * longer resolves.
+ */
+export function resolveBudgetEntityLabel(
+    businessEntityId: string | null | undefined,
+    businessEntityNameById: ReadonlyMap<string, string>
+): string {
+    if (!businessEntityId) {
+        return PERSONAL_FINANCE_LABEL;
+    }
+
+    return (
+        businessEntityNameById.get(businessEntityId) ??
+        UNKNOWN_ENTITY_LABEL
+    );
+}
 
 // The label to show for a budget's category. `null` returns undefined so
 // the caller can render its own overall-budget wording; a categoryId
@@ -102,11 +147,24 @@ export function resolveBudgetCategoryLabel(
 // budget whose category can't be resolved (e.g. a deleted category -
 // handled properly in a later phase) is labelled "Unknown category"
 // rather than being conflated with an overall budget.
+//
+// Phase A2: only the summary's active `lines` by default - the Dashboard
+// relies on that. `includeInactive` appends the `inactiveLines` after
+// them for the Budgets page.
 export function buildBudgetReportRows(
     summary: BudgetSpendingSummary,
-    categoryNameById: ReadonlyMap<string, string>
+    categoryNameById: ReadonlyMap<string, string>,
+    options: {
+        includeInactive?: boolean;
+        /** entity id -> name; enables `businessEntityLabel` (Phase A3). */
+        businessEntityNameById?: ReadonlyMap<string, string>;
+    } = {}
 ): BudgetReportRow[] {
-    return summary.lines.map(line => {
+    const lines = options.includeInactive
+        ? [...summary.lines, ...(summary.inactiveLines ?? [])]
+        : summary.lines;
+
+    return lines.map(line => {
         const isOverallBudget = line.categoryId === null;
 
         const categoryLabel = isOverallBudget
@@ -125,12 +183,67 @@ export function buildBudgetReportRows(
             percentageUsed: line.percentageUsed,
             overBudget: line.overBudget,
             status: describeBudgetStatus(line),
+            isActive: line.isActive !== false,
+            periodType: line.periodType,
+            periodStart: line.periodStart,
+            periodEnd: line.periodEnd,
+            periodCount: line.periodCount,
+            includeChildCategories: Boolean(
+                line.includeChildCategories
+            ),
+            businessEntityId: line.businessEntityId ?? null,
+            businessEntityLabel: options.businessEntityNameById
+                ? resolveBudgetEntityLabel(
+                      line.businessEntityId,
+                      options.businessEntityNameById
+                  )
+                : null,
         };
     });
 }
 
-// Text filter over the rendered rows (budget name + category label).
-// Mirrors the existing Budgets page search behaviour.
+// ---------------------------------------------------------------------
+// Phase A2 - Active / Inactive status filter
+// ---------------------------------------------------------------------
+
+export type BudgetStatusFilter = "all" | "active" | "inactive";
+
+/**
+ * "all" by default, so deactivating a budget never hides it - the row
+ * stays, marked Inactive.
+ */
+export const DEFAULT_BUDGET_STATUS_FILTER: BudgetStatusFilter = "all";
+
+export const BUDGET_STATUS_FILTER_LABELS: Record<
+    BudgetStatusFilter,
+    string
+> = {
+    all: "All",
+    active: "Active",
+    inactive: "Inactive",
+};
+
+export function budgetActiveStatusLabel(isActive: boolean): string {
+    return isActive ? "Active" : "Inactive";
+}
+
+export function filterBudgetReportRowsByStatus(
+    rows: readonly BudgetReportRow[],
+    filter: BudgetStatusFilter
+): BudgetReportRow[] {
+    switch (filter) {
+        case "all":
+            return [...rows];
+        case "active":
+            return rows.filter(row => row.isActive);
+        case "inactive":
+            return rows.filter(row => !row.isActive);
+    }
+}
+
+// Text filter over the rendered rows (budget name + category label +
+// entity label when present). Mirrors the existing Budgets page search
+// behaviour.
 export function filterBudgetReportRows(
     rows: readonly BudgetReportRow[],
     query: string
@@ -142,7 +255,7 @@ export function filterBudgetReportRows(
     }
 
     return rows.filter(row =>
-        `${row.budgetName} ${row.categoryLabel}`
+        `${row.budgetName} ${row.categoryLabel} ${row.businessEntityLabel ?? ""}`
             .toLowerCase()
             .includes(normalized)
     );
@@ -244,4 +357,66 @@ export function resolveBudgetCurrencyScopes(
             right?.code ?? b
         );
     });
+}
+
+// ---------------------------------------------------------------------
+// Phase A3 (D4) - period caption
+// ---------------------------------------------------------------------
+
+const PERIOD_TYPE_LABELS: Record<string, string> = {
+    MONTHLY: "Monthly",
+    QUARTERLY: "Quarterly",
+    YEARLY: "Yearly",
+    CUSTOM: "Custom",
+};
+
+const PERIOD_UNIT_LABELS: Record<string, [string, string]> = {
+    QUARTERLY: ["quarter", "quarters"],
+    YEARLY: ["year", "years"],
+};
+
+/** YYYY-MM-DD -> local-midnight Date (no UTC shift). */
+function localDate(value: string): Date {
+    const [year, month, day] = value
+        .slice(0, 10)
+        .split("-")
+        .map(Number);
+
+    return new Date(year, month - 1, day);
+}
+
+/**
+ * The caption under a non-Monthly row: its period type and the exact
+ * dates its budget and actual cover, e.g. "Quarterly · 01/10/2026 -
+ * 31/12/2026". A Quarterly / Yearly period is never split, so in a Month
+ * view this shows the whole period the figures belong to. Monthly rows
+ * get none - their period is the view's own months. `formatDate` is the
+ * app's date formatter (useDateFormatter).
+ */
+export function describeBudgetRowPeriod(
+    row: Pick<
+        BudgetReportRow,
+        "periodType" | "periodStart" | "periodEnd" | "periodCount"
+    >,
+    formatDate: (value: Date) => string
+): string | null {
+    const type = (row.periodType ?? "").toUpperCase();
+
+    if (type === "MONTHLY") {
+        return null;
+    }
+
+    const label = PERIOD_TYPE_LABELS[type] ?? row.periodType;
+    const start = formatDate(localDate(row.periodStart));
+    const end = row.periodEnd
+        ? formatDate(localDate(row.periodEnd))
+        : "open-ended";
+
+    const units = PERIOD_UNIT_LABELS[type];
+    const count =
+        units && row.periodCount > 1
+            ? ` (${row.periodCount} ${units[1]})`
+            : "";
+
+    return `${label} · ${start} – ${end}${count}`;
 }

@@ -1,5 +1,3 @@
-import { useEffect, useState } from "react";
-
 import { ShoppingBag } from "lucide-react";
 
 import {
@@ -13,53 +11,40 @@ import { useMoneyFormatter } from "@/core/formatting";
 
 import {
     DashboardService,
-    DEFAULT_DASHBOARD_PERIOD,
-    resolveDashboardPeriod,
-    type DashboardPeriod,
     type ExpenseBreakdownItem,
 } from "../../services";
 import { PeriodSelect } from "../common/PeriodSelect";
+import { useCardPeriod } from "./cardPeriod";
 import { buildExpenseSegments } from "./expenseSegments";
 
 interface ExpenseBreakdownCardProps {
-    data: ExpenseBreakdownItem[];
+    data: ExpenseBreakdownItem[];    /** The main Dashboard range's data is still loading. */
+    loading?: boolean;
+    /** Changes whenever the main Dashboard range changes. */
+    rangeKey?: string;
 }
 
 export function ExpenseBreakdownCard({
     data,
+    loading = false,
+    rangeKey = "",
 }: ExpenseBreakdownCardProps) {
     const formatMoney = useMoneyFormatter();
 
-    const [period, setPeriod] = useState<DashboardPeriod>(
-        DEFAULT_DASHBOARD_PERIOD,
-    );
-
-    const [fetched, setFetched] = useState<
-        ExpenseBreakdownItem[] | null
-    >(null);
-
-    useEffect(() => {
-        let active = true;
-
-        new DashboardService()
-            .getExpenseBreakdown(resolveDashboardPeriod(period))
-            .then((result) => {
-                if (active) {
-                    setFetched(result);
-                }
-            })
-            .catch(() => {
-                if (active) {
-                    setFetched([]);
-                }
-            });
-
-        return () => {
-            active = false;
-        };
-    }, [period]);
-
-    const items: ExpenseBreakdownItem[] = fetched ?? data;
+    // Follows the main Dashboard range unless this card's own period
+    // filter overrides it (see cardPeriod.ts).
+    const {
+        period,
+        setPeriod,
+        data: items,
+        loading: periodLoading,
+    } = useCardPeriod<ExpenseBreakdownItem>({
+        dashboardData: data,
+        dashboardLoading: loading,
+        rangeKey,
+        fetchPeriod: range =>
+            new DashboardService().getExpenseBreakdown(range),
+    });
 
     /*
      * Single source of truth for category colours. The donut reads
@@ -79,7 +64,11 @@ export function ExpenseBreakdownCard({
 
     return (
         <Card
-            className="h-full rounded-[20px] border border-slate-200/80 bg-white p-4 shadow-[0_4px_20px_rgba(15,23,42,0.05)]"
+            className={`h-full rounded-[20px] border border-slate-200/80 bg-white p-4 shadow-[0_4px_20px_rgba(15,23,42,0.05)] transition-opacity ${
+                periodLoading ? "opacity-60" : ""
+            }`}
+            aria-busy={periodLoading}
+            data-testid="expense-breakdown-card"
         >
 
             <div className="flex items-start justify-between">
@@ -98,7 +87,13 @@ export function ExpenseBreakdownCard({
 
             </div>
 
-            {displayData.length === 0 ? (
+            {periodLoading && items.length === 0 ? (
+
+                <div className="flex flex-1 select-none items-center justify-center py-10 text-[13px] text-slate-500">
+                    Loading…
+                </div>
+
+            ) : displayData.length === 0 ? (
 
                 <div className="flex flex-1 select-none flex-col items-center justify-center gap-1 text-center">
 

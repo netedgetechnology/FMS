@@ -1,4 +1,5 @@
 mod backup;
+mod budget_history;
 mod category_import;
 mod db_backup;
 mod documents;
@@ -43,6 +44,7 @@ pub fn run() {
             loan_payment::reverse_emi_payment_atomic,
             overdraft_update::update_overdraft_atomic,
             rate_change::record_rate_change_atomic,
+            budget_history::apply_budget_change_atomic,
             category_import::create_categories_atomic,
             category_import::save_category_csv_template,
         ])

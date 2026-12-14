@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
     useForm,
 } from "react-hook-form";
@@ -24,8 +24,20 @@ import {
 } from "@/modules/business-entities/hooks";
 
 import {
+    buildCategoryParentMap,
+    descendantCategoryIds,
+} from "../services/budgetCategoryScope";
+
+import {
     useCurrencies,
 } from "@/modules/currencies/hooks";
+import type {
+    Currency,
+} from "@/modules/currencies/types";
+
+import {
+    useDisplaySettings,
+} from "@/core/formatting";
 
 export interface BudgetFormProps {
     defaultValues?: Partial<BudgetFormValues>;
@@ -35,6 +47,8 @@ export interface BudgetFormProps {
         values: BudgetFormValues
     ) => Promise<void> | void;
     onCancel?: () => void;
+    /** Phase B1: the start date cannot change (edit, with history). */
+    lockStartDate?: boolean;
 }
 
 /**
@@ -116,12 +130,102 @@ export function resolveBudgetCategoryOptions(
     return eligible;
 }
 
+/**
+ * Phase A3 (D6): the names of the categories a budget on `categoryId`
+ * would also count when it includes subcategories - every category
+ * below it, at any depth, sorted by name. Empty for no category.
+ */
+export function budgetSubcategoryNames(
+    categoryId: string | null | undefined,
+    categories: readonly Pick<Category, "id" | "parentId" | "name">[]
+): string[] {
+    if (!categoryId) {
+        return [];
+    }
+
+    const ids = descendantCategoryIds(
+        categoryId,
+        buildCategoryParentMap(categories)
+    );
+
+    return categories
+        .filter(category => ids.has(category.id))
+        .map(category => category.name)
+        .sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Only a CUSTOM budget must have an end date (budgetValidation enforces
+ * it). Every period type may have one - a recurring budget can stop on a
+ * date - and the form never clears it (Phase A3, D4).
+ */
+export function budgetEndDateRequired(
+    periodType: string | null | undefined
+): boolean {
+    return periodType === "CUSTOM";
+}
+
+/**
+ * The currency a NEW budget starts on: the application's configured
+ * default currency (Settings > General, `general.default_currency` - a
+ * currency code, read through useDisplaySettings, which already falls
+ * back to the built-in default when the setting is unavailable),
+ * resolved to this currency list's id. The same convention as
+ * AccountForm / BusinessEntityForm / FinancialPlanForm /
+ * FinancialGoalForm: when that code is not in the list, nothing is
+ * preselected and the user picks one.
+ *
+ * Never `currencies[0]`: the list is ordered by the currencies table's
+ * own `is_default` flag, which can be out of sync with Settings (left on
+ * USD from initial seeding) - the cause of Add Budget defaulting to USD
+ * while Settings said INR.
+ */
+export function resolveBudgetDefaultCurrencyId(
+    currencies: readonly Pick<Currency, "id" | "code">[],
+    appDefaultCurrencyCode: string
+): string {
+    return (
+        currencies.find(
+            currency =>
+                currency.code === appDefaultCurrencyCode
+        )?.id ?? ""
+    );
+}
+
+/**
+ * Whether the form should (re)select the application default currency.
+ * Only for a new budget (an edited budget always shows its own saved
+ * currency), only while the user has not picked a currency themselves,
+ * and only once the default resolves to a real currency. Re-applying
+ * while untouched lets the selection follow the Settings value once it
+ * finishes loading (or changes) instead of keeping a stale initial one.
+ */
+export function shouldPreselectBudgetCurrency({
+    editingCurrencyId,
+    currencyPickedByUser,
+    currentCurrencyId,
+    defaultCurrencyId,
+}: {
+    editingCurrencyId: string | null | undefined;
+    currencyPickedByUser: boolean;
+    currentCurrencyId: string | null | undefined;
+    defaultCurrencyId: string;
+}): boolean {
+    return (
+        !editingCurrencyId &&
+        !currencyPickedByUser &&
+        defaultCurrencyId !== "" &&
+        currentCurrencyId !== defaultCurrencyId
+    );
+}
+
 export function BudgetForm({
     defaultValues,
     loading = false,
     submitLabel = "Create Budget",
     onSubmit,
     onCancel,
+    lockStartDate = false,
 }: BudgetFormProps) {
     const {
         categories,
@@ -137,6 +241,23 @@ export function BudgetForm({
         currencies,
         loading: currenciesLoading,
     } = useCurrencies();
+
+    // The application's configured default currency (Settings), as this
+    // currency list's id - see resolveBudgetDefaultCurrencyId.
+    const { defaultCurrency } = useDisplaySettings();
+
+    const defaultCurrencyId = useMemo(
+        () =>
+            resolveBudgetDefaultCurrencyId(
+                currencies,
+                defaultCurrency
+            ),
+        [currencies, defaultCurrency]
+    );
+
+    // Set once the user chooses a currency in this form, so the
+    // application default never overrides their choice.
+    const currencyPickedByUser = useRef(false);
 
     // See resolveBudgetCategoryOptions's own doc comment above for why
     // the budget's current category always gets a matching <option>
@@ -170,6 +291,7 @@ export function BudgetForm({
             currencyId: "",
             alertThreshold: 80,
             isActive: true,
+            includeChildCategories: false,
             ...defaultValues,
         }),
         [defaultValues]
@@ -181,6 +303,7 @@ export function BudgetForm({
     });
 
     useEffect(() => {
+        currencyPickedByUser.current = false;
         form.reset(initialValues);
     }, [form, initialValues]);
 useEffect(() => {
@@ -256,35 +379,60 @@ useEffect(() => {
     const periodType =
         form.watch("periodType");
 
-    useEffect(() => {
-        if (
-            periodType !== "CUSTOM" &&
-            form.getValues("endDate")
-        ) {
-            form.setValue(
-                "endDate",
-                "",
-                {
-                    shouldValidate: true,
-                }
-            );
-        }
-    }, [periodType, form]);
+    // Phase A3 (D6): the subcategory option only applies to a category
+    // budget; it lists what "include subcategories" would add.
+    const selectedCategoryId =
+        form.watch("categoryId");
 
+    const subcategoryNames = useMemo(
+        () =>
+            budgetSubcategoryNames(
+                selectedCategoryId,
+                categories
+            ),
+        [selectedCategoryId, categories]
+    );
+
+    // Phase A3 (D4): the end date is never cleared behind the user's
+    // back. It used to be wiped (and the field disabled) for every
+    // non-CUSTOM period - so merely opening Edit on a Monthly budget that
+    // ends on a date and saving silently made it open-ended. Recurring
+    // budgets may end on a date; only CUSTOM requires one.
+
+    // A new budget starts on the application's default currency (Settings),
+    // never on whichever currency happens to be first in the list. An
+    // edited budget keeps its own saved currency (defaultValues.currencyId,
+    // applied above), and a currency the user picked is never replaced.
     useEffect(() => {
         if (
-            !form.getValues("currencyId") &&
-            currencies.length > 0
+            !shouldPreselectBudgetCurrency({
+                editingCurrencyId:
+                    defaultValues?.currencyId,
+                currencyPickedByUser:
+                    currencyPickedByUser.current,
+                currentCurrencyId:
+                    form.getValues("currencyId"),
+                defaultCurrencyId,
+            })
         ) {
-            form.setValue(
-                "currencyId",
-                currencies[0].id,
-                {
-                    shouldValidate: true,
-                }
-            );
+            return;
         }
-    }, [currencies, form]);
+
+        form.setValue(
+            "currencyId",
+            defaultCurrencyId,
+            {
+                shouldValidate: true,
+            }
+        );
+    }, [
+        defaultValues?.currencyId,
+        defaultCurrencyId,
+        initialValues,
+        form,
+    ]);
+
+    const currencyField = form.register("currencyId");
 
     const relatedDataLoading =
         categoriesLoading ||
@@ -415,6 +563,34 @@ useEffect(() => {
                     )}
                 </div>
 
+                {selectedCategoryId ? (
+                    <div className="col-span-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                        <label className="flex items-center gap-3">
+                            <input
+                                type="checkbox"
+                                {...form.register(
+                                    "includeChildCategories"
+                                )}
+                                disabled={loading}
+                                className="h-4 w-4 rounded border-slate-300"
+                            />
+
+                            <span className="text-sm font-medium text-slate-700">
+                                Include subcategories
+                            </span>
+                        </label>
+
+                        <p
+                            data-budget-subcategories
+                            className="mt-1 pl-7 text-xs text-slate-500"
+                        >
+                            {subcategoryNames.length > 0
+                                ? `Also counts spending in ${subcategoryNames.join(", ")}. A subcategory with its own active budget for the same months can't be included.`
+                                : "This category has no subcategories yet. If you tick this, subcategories added later will be counted too."}
+                        </p>
+                    </div>
+                ) : null}
+
                 <div className="space-y-2">
                     <label className="text-sm font-medium text-slate-700">
                         Budget Amount
@@ -495,8 +671,22 @@ useEffect(() => {
                             "startDate"
                         )}
                         disabled={loading}
-                        className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 outline-none focus:border-slate-500 disabled:opacity-50"
+                        // Phase B1: fixed once a budget has history. readOnly
+                        // (not disabled) so the value is still submitted.
+                        readOnly={lockStartDate}
+                        title={
+                            lockStartDate
+                                ? "A budget's start date is fixed. To budget from another date, end this budget and create a new one."
+                                : undefined
+                        }
+                        className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 outline-none focus:border-slate-500 disabled:opacity-50 read-only:bg-slate-50 read-only:text-slate-500"
                     />
+
+                    {lockStartDate && (
+                        <p className="text-xs text-slate-500">
+                            Fixed for this budget.
+                        </p>
+                    )}
 
                     {form.formState.errors.startDate && (
                         <p className="text-xs text-red-500">
@@ -511,8 +701,9 @@ useEffect(() => {
                 <div className="space-y-2">
                     <label className="text-sm font-medium text-slate-700">
                         End Date
-                        {periodType !== "CUSTOM" &&
-                            " (Optional)"}
+                        {!budgetEndDateRequired(
+                            periodType
+                        ) && " (Optional)"}
                     </label>
 
                     <input
@@ -520,10 +711,7 @@ useEffect(() => {
                         {...form.register(
                             "endDate"
                         )}
-                        disabled={
-                            loading ||
-                            periodType !== "CUSTOM"
-                        }
+                        disabled={loading}
                         className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 outline-none focus:border-slate-500 disabled:opacity-50"
                     />
 
@@ -543,9 +731,11 @@ useEffect(() => {
                     </label>
 
                     <select
-                        {...form.register(
-                            "currencyId"
-                        )}
+                        {...currencyField}
+                        onChange={event => {
+                            currencyPickedByUser.current = true;
+                            void currencyField.onChange(event);
+                        }}
                         disabled={
                             loading ||
                             currenciesLoading

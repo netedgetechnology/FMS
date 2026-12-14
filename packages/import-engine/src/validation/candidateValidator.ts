@@ -2,6 +2,30 @@ import type {
     NormalizedTransactionCandidate,
     ImportValidationResult,
 } from "../types";
+import { describeStatementCode } from "../parser/statementCodes";
+
+// Why a row's type is missing. A row the statement marked with its own
+// non-C/D posting code says so (and never guesses what it means); every
+// other row keeps the generic message.
+function typeErrorMessage(
+    candidate: NormalizedTransactionCandidate
+): string {
+    const code = candidate.statementCode;
+
+    if (!code) {
+        return "Transaction type could not be determined.";
+    }
+
+    if (code.uncoded) {
+        return "Uncoded line: the statement prints no Debit/Credit code for this row, although its legend codes every posting, so it is not counted as a debit or credit. Choose Income or Expense to include it - this may double-count another transaction.";
+    }
+
+    if (code.memo) {
+        return `Memo line, ${describeStatementCode(code)}: the statement does not count it as a debit or credit. Choose Income or Expense to include it - this may double-count the original transaction.`;
+    }
+
+    return `Transaction type could not be determined: the statement marks this row with ${describeStatementCode(code)}, which is not a debit or credit marker. Check the statement and choose Income or Expense.`;
+}
 
 export function validateCandidates(
     candidates: NormalizedTransactionCandidate[]
@@ -49,7 +73,7 @@ export function validateCandidates(
                 rowNumber: candidate.rowNumber,
                 field: "type",
                 message:
-                    "Transaction type could not be determined.",
+                    typeErrorMessage(candidate),
             });
         }
     }

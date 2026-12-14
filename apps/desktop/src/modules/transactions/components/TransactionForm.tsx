@@ -15,6 +15,9 @@ import {
 
 import { FormField } from "@/components/forms";
 
+import { TransactionService } from "../services";
+import { RefundOfField } from "./RefundOfField";
+
 import { useAccounts } from "@/modules/accounts/hooks";
 import { AccountType, type Account } from "@/modules/accounts/types";
 
@@ -74,6 +77,11 @@ export interface TransactionFormProps {
      * statement contradicts the new side.
      */
     originalSide?: DebitCreditSide | null;
+    /**
+     * Edit only: the transaction's id - its stored refund link (Budgets
+     * Phase A4, D7) is loaded into the "Refund of" picker.
+     */
+    transactionId?: string | null;
 }
 
 // Last 4 digits of the card number, masked, for the Card Reference picker.
@@ -148,6 +156,7 @@ export function TransactionForm({
     statementSide = null,
     linkedMovementKind = null,
     originalSide = null,
+    transactionId = null,
 }: TransactionFormProps) {
     const { accounts } = useAccounts();
     const { categories } = useCategories();
@@ -214,6 +223,38 @@ export function TransactionForm({
     const accountId = watch("accountId");
     const categoryId = watch("categoryId");
     const transactionType = watch("type");
+
+    // Budgets Phase A4 (D7): load an edited transaction's stored refund
+    // link into the picker (undefined until then = "keep as stored").
+    useEffect(() => {
+        if (!transactionId) {
+            return;
+        }
+
+        let cancelled = false;
+
+        new TransactionService()
+            .getRefundLink(transactionId)
+            .then(link => {
+                if (!cancelled && getValues("refundOfTransactionId") === undefined) {
+                    setValue("refundOfTransactionId", link);
+                }
+            })
+            .catch(error => {
+                console.error("Failed to read the refund link:", error);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [transactionId, getValues, setValue]);
+
+    // Only Income can be a refund: choosing another Type clears the link.
+    useEffect(() => {
+        if (transactionType !== "income" && getValues("refundOfTransactionId")) {
+            setValue("refundOfTransactionId", null);
+        }
+    }, [transactionType, getValues, setValue]);
 
     const selectedAccountForType = activeAccounts.find(
         account => account.id === accountId
@@ -914,6 +955,22 @@ export function TransactionForm({
                     )}
                 </div>
             </Section>
+
+            {transactionType === "income" && (
+                <Controller
+                    control={control}
+                    name="refundOfTransactionId"
+                    render={({ field }) => (
+                        <RefundOfField
+                            value={field.value}
+                            onChange={field.onChange}
+                            accountId={accountId}
+                            accounts={accounts}
+                            refundId={transactionId}
+                        />
+                    )}
+                />
+            )}
 
             <Section title="Additional Information">
                 <div className="grid grid-cols-2 gap-x-5 gap-y-3">

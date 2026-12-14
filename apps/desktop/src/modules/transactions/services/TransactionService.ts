@@ -9,6 +9,16 @@ import {
 import {
     TransactionRepository,
 } from "../repositories";
+import {
+    REFUND_LINKS_UNAVAILABLE_MESSAGE,
+    TransactionRefundLinkRepository,
+} from "../repositories/TransactionRefundLinkRepository";
+import { currencyFractionDigits } from "@/modules/budgets/services/budgetMoney";
+
+import {
+    originalExpenseAmountError,
+    refundLinkError,
+} from "./refundLink";
 
 import { LoanSchedulePaymentRepository } from "@/modules/loans/repositories/LoanSchedulePaymentRepository";
 import { OverdraftTransactionLinkRepository } from "@/modules/loans/repositories/OverdraftTransactionLinkRepository";
@@ -66,6 +76,10 @@ function providedFields<T extends object>(request: T): Partial<T> {
 export class TransactionService {
     private readonly repository =
         new TransactionRepository();
+
+    // Budgets Phase A4 (D7): income refund -> original expense links.
+    private readonly refundLinkRepository =
+        new TransactionRefundLinkRepository();
 
     // Loans Phase 6 - a transaction that records an EMI payment must
     // be reversed through the loan's own EMI schedule (which also
@@ -297,11 +311,101 @@ export class TransactionService {
         const transaction =
             await this.prepareCreate(request);
 
+        // Budgets Phase A4 (D7): an explicit refund link is checked BEFORE
+        // anything is written, so a refused link never leaves a half-saved
+        // transaction. Imports never send one.
+        const refundOf =
+            request.refundOfTransactionId?.trim() || null;
+
+        if (refundOf !== null) {
+            await this.assertRefundLink(
+                {
+                    id: null,
+                    type: transaction.type,
+                    amount: transaction.amount,
+                    accountId: transaction.accountId,
+                },
+                refundOf
+            );
+        }
+
         await this.repository.create(
             transaction
         );
 
+        if (refundOf !== null) {
+            await this.refundLinkRepository.setLink(
+                transaction.id,
+                refundOf
+            );
+        }
+
         return transaction.id;
+    }
+
+    /**
+     * Budgets Phase A4 (D7): refuse a refund link that breaks a rule
+     * (refundLink.ts) - income only, a live expense in the same currency,
+     * cumulative refunds never above the original. Reads only.
+     */
+    private async assertRefundLink(
+        refund: {
+            id: string | null;
+            type: TransactionType;
+            amount: number;
+            accountId: string;
+        },
+        refundOfTransactionId: string
+    ): Promise<void> {
+        if (!(await this.refundLinkRepository.isAvailable())) {
+            throw new Error(REFUND_LINKS_UNAVAILABLE_MESSAGE);
+        }
+
+        const [original, currencyId, alreadyRefunded] =
+            await Promise.all([
+                this.refundLinkRepository.getOriginal(
+                    refundOfTransactionId
+                ),
+                this.refundLinkRepository.getAccountCurrency(
+                    refund.accountId
+                ),
+                this.refundLinkRepository.getRefundAmounts(
+                    refundOfTransactionId,
+                    refund.id
+                ),
+            ]);
+
+        const error = refundLinkError(
+            {
+                id: refund.id,
+                type: refund.type,
+                amount: refund.amount,
+                currencyId,
+            },
+            original,
+            alreadyRefunded
+        );
+
+        if (error) {
+            throw new Error(error);
+        }
+    }
+
+    /** Budgets Phase A4 (D7): the expense this transaction refunds, or null. */
+    async getRefundLink(id: string): Promise<string | null> {
+        return await this.refundLinkRepository.getLinkFor(id);
+    }
+
+    /** Budgets Phase A4 (D7): whether refund links exist (migration 056). */
+    async refundLinksAvailable(): Promise<boolean> {
+        return await this.refundLinkRepository.isAvailable();
+    }
+
+    /** Budgets Phase A4 (D7): every live refund -> original link. */
+    async getRefundLinkRows(): Promise<
+        { id: string; refundOfTransactionId: string }[]
+    > {
+        return await this.refundLinkRepository.getLinks();
     }
 
     // Everything create() does except the insert: type resolution, the
@@ -512,6 +616,59 @@ export class TransactionService {
             ...providedFields(request),
         };
 
+        // Budgets Phase A4 (D7): an expense with refunds linked to it can't
+        // be edited below their total. Checked only when an edit LOWERS an
+        // expense's amount (no other edit reads the links); the refunds
+        // are never changed.
+        if (
+            existing.type === "expense" &&
+            request.amount !== undefined &&
+            Math.abs(Number(request.amount)) < Math.abs(Number(existing.amount))
+        ) {
+            const [refundAmounts, currencyCode] = await Promise.all([
+                this.refundLinkRepository.getRefundAmounts(
+                    existing.id,
+                    null
+                ),
+                this.refundLinkRepository.getAccountCurrencyCode(
+                    existing.accountId
+                ),
+            ]);
+
+            // Compared at the expense's own currency precision
+            // (JPY 0 decimals, INR 2, KWD 3).
+            const amountError = originalExpenseAmountError(
+                Number(request.amount),
+                refundAmounts,
+                currencyFractionDigits(currencyCode)
+            );
+
+            if (amountError) {
+                throw new Error(amountError);
+            }
+        }
+
+        // Budgets Phase A4 (D7): undefined keeps the stored refund link;
+        // a value sets it, null clears it. A new / kept link is checked
+        // against the transaction as it will be saved, before writing.
+        const refundChange = request.refundOfTransactionId;
+        const refundOf =
+            refundChange === undefined
+                ? undefined
+                : refundChange?.trim() || null;
+
+        if (refundOf) {
+            await this.assertRefundLink(
+                {
+                    id: existing.id,
+                    type: typing.type,
+                    amount: Number(merged.amount),
+                    accountId: merged.accountId,
+                },
+                refundOf
+            );
+        }
+
         await this.repository.update({
             ...merged,
 
@@ -583,6 +740,13 @@ export class TransactionService {
             originalNarration:
                 merged.originalNarration?.trim() || null,
         });
+
+        if (refundOf !== undefined) {
+            await this.refundLinkRepository.setLink(
+                existing.id,
+                refundOf
+            );
+        }
 
         // An overdraft principal link follows the corrected direction
         // (Repayment <-> Drawdown), so the OD counts it the way the money

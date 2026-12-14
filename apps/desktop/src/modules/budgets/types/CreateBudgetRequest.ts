@@ -11,4 +11,6 @@ export interface CreateBudgetRequest {
     currencyId: string;
     alertThreshold?: number;
     isActive?: boolean;
+    /** Phase A3 (D6). Ignored (stored false) for an overall budget. */
+    includeChildCategories?: boolean;
 }

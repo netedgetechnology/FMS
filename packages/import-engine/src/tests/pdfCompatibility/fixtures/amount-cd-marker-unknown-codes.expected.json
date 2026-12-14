@@ -1,0 +1,76 @@
+{
+  "source": "Synthetic credit-card statement with a C/D code legend, and rows ending in codes whose meaning does not establish a memo line: X (not defined in the legend), FP (defined as Flexipay) and T (defined as Temporary Credit). Each keeps its printed code but stays unresolved (type null, memo false) for manual review - no code is ever guessed as debit, credit or memo.",
+  "importType": "CREDIT_CARD_PDF",
+  "features": [
+    "amount-only",
+    "single-letter-cd-marker",
+    "statement-code-legend",
+    "unknown-statement-code"
+  ],
+  "expect": {
+    "validationErrors": 3,
+    "balanceReconciliation": {
+      "checkedRows": 0,
+      "mismatches": 0
+    },
+    "rows": [
+      {
+        "date": "2026-07-02",
+        "type": "income",
+        "amount": 15000,
+        "balance": null,
+        "statementCode": null
+      },
+      {
+        "date": "2026-07-04",
+        "type": "expense",
+        "amount": 1820,
+        "balance": null,
+        "statementCode": null
+      },
+      {
+        "date": "2026-07-06",
+        "type": null,
+        "amount": 3000,
+        "balance": null,
+        "description": "PLAN BOOKING ADJUSTMENT",
+        "statementCode": {
+          "code": "X",
+          "meaning": null,
+          "memo": false
+        }
+      },
+      {
+        "date": "2026-07-09",
+        "type": null,
+        "amount": 7500,
+        "balance": null,
+        "description": "FLEXIPAY BOOKING",
+        "statementCode": {
+          "code": "FP",
+          "meaning": "Flexipay",
+          "memo": false
+        }
+      },
+      {
+        "date": "2026-07-11",
+        "type": null,
+        "amount": 999,
+        "balance": null,
+        "description": "DISPUTED CHARGE HOLD",
+        "statementCode": {
+          "code": "T",
+          "meaning": "Temporary Credit",
+          "memo": false
+        }
+      },
+      {
+        "date": "2026-07-15",
+        "type": "expense",
+        "amount": 499,
+        "balance": null,
+        "statementCode": null
+      }
+    ]
+  }
+}

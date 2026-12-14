@@ -22,6 +22,13 @@ interface ExpectedRow {
     balance: number | null;
     reference?: string | null;
     description?: string;
+    // The non-C/D posting code the statement printed on the row and its
+    // legend meaning (null = no code). Checked only when given.
+    statementCode?: {
+        code: string;
+        meaning: string | null;
+        memo: boolean;
+    } | null;
 }
 
 interface CompatibilityCase {
@@ -139,6 +146,28 @@ describe("PDF layout compatibility corpus", () => {
                 expect(
                     candidate?.payee,
                 ).toBeTruthy();
+            });
+        });
+
+        it("keeps each row's printed statement code", () => {
+            spec.expect.rows.forEach((row, index) => {
+                if (row.statementCode === undefined) {
+                    return;
+                }
+
+                const candidate =
+                    result.candidates[index];
+
+                expect(
+                    candidate?.statementCode ?? null,
+                ).toEqual(row.statementCode);
+
+                // The original code survives in the raw row as printed.
+                if (row.statementCode) {
+                    expect(
+                        candidate?.rawData["Statement Code"],
+                    ).toBe(row.statementCode.code);
+                }
             });
         });
 

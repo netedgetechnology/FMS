@@ -39,13 +39,18 @@ import {
     validateCandidates,
     reconcileBalanceChain,
     describeBalanceMismatch,
+    isMemoLine,
 } from "@financeos/import-engine";
 import {
     isRawNarrationPayee,
+    learnMemoLineDirection,
     learnRuleFromCorrection,
     learningKeyForCandidate,
+    resolveMemoLineRule,
     ruleAppliesLearnedValues,
     type LearnableValues,
+    type MemoDirection,
+    type ResolvedMemoRule,
 } from "./learningKey";
 import {
     applyCustomImportRules,
@@ -55,6 +60,7 @@ import {
     normalizeRuleText,
     type CategoryDirectionLocks,
     type CustomRuleApplication,
+    type CustomRuleField,
 } from "./customImportRules";
 
 import type {
@@ -87,6 +93,9 @@ export interface ExcelPreviewResult
     sheetNames: string[];
     matchedLearnedRuleRowNumbers: Set<number>;
     customRuleState?: CustomRulePreviewState;
+    // Memo lines with a learned Income/Expense (see
+    // EnrichedCandidatesResult.learnedMemoDirections).
+    learnedMemoDirections?: Map<number, MemoDirection>;
 }
 
 // CsvPreviewResult (from @financeos/import-engine) doesn't know about
@@ -98,6 +107,9 @@ export interface CsvPreviewResultWithLearning
     extends CsvPreviewResult {
     matchedLearnedRuleRowNumbers: Set<number>;
     customRuleState?: CustomRulePreviewState;
+    // Memo lines with a learned Income/Expense (see
+    // EnrichedCandidatesResult.learnedMemoDirections).
+    learnedMemoDirections?: Map<number, MemoDirection>;
 }
 
 // Custom Import Rule state carried with a preview so the page can re-apply
@@ -212,6 +224,10 @@ export interface ImportCandidatesOptions {
     // balance is still the next row's previous balance - and a skipped
     // row counts as resolved.
     requireBalanceReconciliation?: boolean;
+    // Statement memo lines (see isMemoLine) the user explicitly chose to
+    // include. Every other memo line is left out of the import, whatever
+    // skippedRowNumbers says - a memo line is never imported by default.
+    includedMemoRowNumbers?: ReadonlySet<number>;
 }
 
 export class BalanceMismatchImportError extends Error {
@@ -242,6 +258,10 @@ export interface EnrichedCandidatesResult {
     // self-learned rule match this row", reused as-is by the Import
     // Preview's Self-Learning indicator (never recomputed separately).
     matchedRowNumbers: Set<number>;
+    // Memo lines (see isMemoLine) with a learned Income/Expense - offered
+    // only after the user explicitly includes the row (never applied to
+    // the candidate). Optional: absent = none learned.
+    learnedMemoDirections?: Map<number, MemoDirection>;
 }
 
 // Populates each candidate's Payee, Transaction Type, and Notes from a
@@ -266,6 +286,9 @@ export async function enrichCandidatesWithLearnedRulesDetailed(
     const matchedRowNumbers =
         new Set<number>();
 
+    const learnedMemoDirections =
+        new Map<number, MemoDirection>();
+
     for (
         const candidate of candidates
     ) {
@@ -277,8 +300,25 @@ export async function enrichCandidatesWithLearnedRulesDetailed(
             continue;
         }
 
-        const rule =
-            await rules.findByAccountAndPattern(
+        // A memo line looks up its own memo key, then (only when exactly
+        // one exists) a rule learned before memo keys existed - see
+        // resolveMemoLineRule. It never changes the row's direction or
+        // its skipped-by-default state: the learned Income/Expense is
+        // only reported here, and offered once the user includes the row.
+        const memo = isMemoLine(candidate)
+            ? await resolveMemoLineRule(rules, accountId, candidate)
+            : null;
+
+        if (memo?.direction) {
+            learnedMemoDirections.set(
+                candidate.rowNumber,
+                memo.direction
+            );
+        }
+
+        const rule = memo
+            ? memo.rule
+            : await rules.findByAccountAndPattern(
                 accountId,
                 pattern
             );
@@ -288,30 +328,50 @@ export async function enrichCandidatesWithLearnedRulesDetailed(
             continue;
         }
 
-        // Only a rule that actually applies a learned value to this row
-        // (a real Payee, Notes, a Category, or a Type different from the
-        // row's detected one - see ruleAppliesLearnedValues) counts as
-        // "an existing learned rule" for the Self-Learning indicator. A
-        // rule Payee that is only a narration of this kind (e.g. a
-        // sibling row's narration with a different reference number) is
-        // never applied - the row keeps its own narration.
-        if (
-            ruleAppliesLearnedValues(
-                {
-                    payee: rule.counterparty,
-                    transactionType: rule.type,
-                    notes: rule.notes,
-                    categoryId: rule.categoryId,
-                },
-                candidate
-            )
-        ) {
+        const applied = applyLearnedRule(candidate, rule);
+
+        if (applied.matched) {
             matchedRowNumbers.add(
                 candidate.rowNumber
             );
         }
 
-        enriched.push({
+        enriched.push(applied.candidate);
+    }
+
+    return {
+        candidates: enriched,
+        matchedRowNumbers,
+        learnedMemoDirections,
+    };
+}
+
+// Applies one learned rule to one row - shared by preview enrichment and
+// the memo-line refresh of a resumed draft (withMemoLineLearning), so both
+// apply learned values identically. `matched`: whether the rule actually
+// applies a learned value to this row (a real Payee, Notes, a Category, or
+// a Type different from the row's detected one - see
+// ruleAppliesLearnedValues), i.e. "an existing learned rule" for the
+// Self-Learning indicator. A rule Payee that is only a narration of this
+// kind (e.g. a sibling row's narration with a different reference number)
+// is never applied - the row keeps its own narration.
+export function applyLearnedRule(
+    candidate: NormalizedTransactionCandidate,
+    rule: LearnedTransactionPatternRule
+): { candidate: NormalizedTransactionCandidate; matched: boolean } {
+    const matched = ruleAppliesLearnedValues(
+        {
+            payee: rule.counterparty,
+            transactionType: rule.type,
+            notes: rule.notes,
+            categoryId: rule.categoryId,
+        },
+        candidate
+    );
+
+    return {
+        matched,
+        candidate: {
             ...candidate,
             payee: isRawNarrationPayee(
                 rule.counterparty,
@@ -329,10 +389,173 @@ export async function enrichCandidatesWithLearnedRulesDetailed(
                 rule.categoryId ??
                 candidate.categoryId ??
                 null,
-        });
+        },
+    };
+}
+
+// Every memo line's learned rule + Income/Expense, looked up read-only
+// with the CURRENT rules (see resolveMemoLineRule). Used when a saved
+// draft is resumed: its preview was built when it was first opened -
+// possibly before memo-line learning existed, or before a rule was
+// learned - so it is refreshed (withMemoLineLearning) instead of trusted.
+export type MemoLineLearning = Map<
+    number,
+    ResolvedMemoRule<LearnedTransactionPatternRule>
+>;
+
+export async function resolveMemoLineLearning(
+    accountId: string,
+    candidates: readonly NormalizedTransactionCandidate[],
+    rules: Pick<TransactionPatternRuleStore, "findByAccountAndPattern">
+): Promise<MemoLineLearning> {
+    const learning: MemoLineLearning = new Map();
+
+    for (const candidate of candidates) {
+        if (!isMemoLine(candidate)) {
+            continue;
+        }
+
+        const resolved = await resolveMemoLineRule(rules, accountId, candidate);
+
+        if (resolved && (resolved.rule || resolved.direction)) {
+            learning.set(candidate.rowNumber, resolved);
+        }
     }
 
-    return { candidates: enriched, matchedRowNumbers };
+    return learning;
+}
+
+// A resumed preview with its memo lines' learning refreshed:
+// - learnedMemoDirections is rebuilt from `learning` (only ever offered
+//   when the user includes the row - see includeMemoLine);
+// - each memo line's learned Payee / Payment Type / Notes / Category is
+//   applied to the preview row exactly as a fresh preview would
+//   (applyLearnedRule). The user's own edits live in PreviewOverrides and
+//   are layered on top of these rows, so a field the user edited keeps
+//   the user's value; only a field without an edit shows the learned one.
+//   A field a Custom Import Rule set on the row keeps the custom rule's
+//   value (Custom Rule > Self-Learning).
+// Never touched: the parsed statement (document, rawData, description,
+// amount, date, statement code), the row's direction (a memo line stays
+// without one, so it stays skipped by default), and every non-memo row.
+// Returns the same preview object when nothing changes.
+export function withMemoLineLearning<
+    T extends {
+        candidates: NormalizedTransactionCandidate[];
+        matchedLearnedRuleRowNumbers: Set<number>;
+        customRuleState?: CustomRulePreviewState;
+        learnedMemoDirections?: Map<number, MemoDirection>;
+    },
+>(preview: T, learning: MemoLineLearning | null): T {
+    if (!learning) {
+        return preview;
+    }
+
+    const directions = new Map<number, MemoDirection>();
+
+    for (const [rowNumber, resolved] of learning) {
+        if (resolved.direction) {
+            directions.set(rowNumber, resolved.direction);
+        }
+    }
+
+    const matched = new Set(preview.matchedLearnedRuleRowNumbers);
+    const state = preview.customRuleState;
+    const learnedRows = state
+        ? new Set(state.learnedRuleRowNumbers)
+        : null;
+
+    const learn = (
+        candidate: NormalizedTransactionCandidate
+    ): NormalizedTransactionCandidate => {
+        const rule = isMemoLine(candidate)
+            ? learning.get(candidate.rowNumber)?.rule
+            : null;
+
+        if (!rule) {
+            return candidate;
+        }
+
+        const applied = applyLearnedRule(candidate, rule);
+
+        if (applied.matched) {
+            matched.add(candidate.rowNumber);
+            learnedRows?.add(candidate.rowNumber);
+        }
+
+        return applied.candidate;
+    };
+
+    const candidates = preview.candidates.map(candidate => {
+        const learned = learn(candidate);
+
+        if (learned === candidate) {
+            return candidate;
+        }
+
+        const owned =
+            state?.applications.get(candidate.rowNumber)?.ruleIdByField ?? {};
+        const keep = (field: CustomRuleField) => field in owned;
+
+        return {
+            ...learned,
+            payee: keep("payee") ? candidate.payee : learned.payee,
+            notes: keep("notes") ? candidate.notes : learned.notes,
+            categoryId: keep("categoryId")
+                ? candidate.categoryId
+                : learned.categoryId,
+            transactionType: keep("transactionType")
+                ? candidate.transactionType
+                : learned.transactionType,
+        };
+    });
+
+    const sameRows = candidates.every(
+        (candidate, index) =>
+            candidate === preview.candidates[index] ||
+            sameLearnedFields(candidate, preview.candidates[index]!)
+    );
+    const sameDirections =
+        directions.size === (preview.learnedMemoDirections?.size ?? 0) &&
+        [...directions].every(
+            ([rowNumber, direction]) =>
+                preview.learnedMemoDirections?.get(rowNumber) === direction
+        );
+    const sameMatched =
+        matched.size === preview.matchedLearnedRuleRowNumbers.size;
+
+    if (sameRows && sameDirections && sameMatched) {
+        return preview;
+    }
+
+    return {
+        ...preview,
+        candidates: sameRows ? preview.candidates : candidates,
+        matchedLearnedRuleRowNumbers: matched,
+        learnedMemoDirections: directions,
+        ...(state && learnedRows
+            ? {
+                  customRuleState: {
+                      ...state,
+                      candidatesBeforeCustomRules:
+                          state.candidatesBeforeCustomRules.map(learn),
+                      learnedRuleRowNumbers: learnedRows,
+                  },
+              }
+            : {}),
+    };
+}
+
+function sameLearnedFields(
+    a: NormalizedTransactionCandidate,
+    b: NormalizedTransactionCandidate
+): boolean {
+    return (
+        a.payee === b.payee &&
+        (a.notes ?? null) === (b.notes ?? null) &&
+        (a.categoryId ?? null) === (b.categoryId ?? null) &&
+        (a.transactionType ?? null) === (b.transactionType ?? null)
+    );
 }
 
 // Re-applies the account's (updated) custom rules to an open preview -
@@ -760,6 +983,7 @@ export class ImportService {
             candidates,
             matchedRowNumbers: matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         } =
             await this.enrichLearnedRules(
                 accountId,
@@ -778,6 +1002,7 @@ export class ImportService {
             duplicates,
             matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         };
     }
 
@@ -801,6 +1026,7 @@ export class ImportService {
             candidates,
             matchedRowNumbers: matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         } =
             await this.enrichLearnedRules(
                 accountId,
@@ -819,6 +1045,7 @@ export class ImportService {
             duplicates,
             matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         };
     }
 
@@ -831,7 +1058,11 @@ export class ImportService {
         // preview result, never logged (see ExcelPasswordError in
         // @financeos/import-engine for how a protected file surfaces
         // here instead of a normal parse result).
-        password?: string
+        password?: string,
+        // 1-based worksheet row the user picked as the transaction
+        // header (with sheetName) - omitted, the engine detects the
+        // transaction table across every sheet.
+        headerRowNumber?: number
     ): Promise<ExcelPreviewResult> {
         // Agile-Encryption-protected .xlsx (the common, modern "Encrypt
         // with Password" case) is decrypted for real here, up front -
@@ -852,7 +1083,8 @@ export class ImportService {
                 resolvedContent,
                 sheetName,
                 importType,
-                password
+                password,
+                headerRowNumber
             );
 
         if (
@@ -875,6 +1107,7 @@ export class ImportService {
             candidates,
             matchedRowNumbers: matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         } =
             await this.enrichLearnedRules(
                 accountId,
@@ -893,6 +1126,7 @@ export class ImportService {
             duplicates,
             matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
             sheetNames:
                 getExcelSheetNames(
                     resolvedContent,
@@ -924,6 +1158,7 @@ export class ImportService {
             candidates,
             matchedRowNumbers: matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         } =
             await this.enrichLearnedRules(
                 accountId,
@@ -940,6 +1175,7 @@ export class ImportService {
                 ),
             matchedLearnedRuleRowNumbers,
             customRuleState,
+            learnedMemoDirections,
         };
     }
     // Executes the import using an already-previewed document + the
@@ -989,8 +1225,21 @@ export class ImportService {
         learningBaselines?: ReadonlyMap<number, LearningBaseline>,
         options: ImportCandidatesOptions = {}
     ): Promise<ImportBatch> {
-        const skipped =
-            options.skippedRowNumbers ?? new Set<number>();
+        const includedMemo =
+            options.includedMemoRowNumbers ?? new Set<number>();
+
+        const skipped = new Set<number>(
+            options.skippedRowNumbers ?? []
+        );
+
+        for (const candidate of candidates) {
+            if (
+                isMemoLine(candidate) &&
+                !includedMemo.has(candidate.rowNumber)
+            ) {
+                skipped.add(candidate.rowNumber);
+            }
+        }
 
         if (options.requireBalanceReconciliation) {
             const unresolved =
@@ -1052,8 +1301,15 @@ export class ImportService {
         const duplicates =
             new Map<number, string>();
 
+        // A statement memo line (see isMemoLine) is skipped by default
+        // and carries no type, so it must not switch duplicate detection
+        // off for every other row of the statement.
         const validation =
-            validateCandidates(candidates);
+            validateCandidates(
+                candidates.filter(
+                    candidate => !isMemoLine(candidate)
+                )
+            );
 
         if (!validation.valid) {
             return duplicates;
@@ -1092,6 +1348,20 @@ export class ImportService {
         return duplicates;
     }
 
+    // Read-only: the current learned rule + Income/Expense of every memo
+    // line in a resumed draft (see resolveMemoLineLearning). Writes
+    // nothing - no rule, no draft, no transaction.
+    async resolveMemoLineLearning(
+        accountId: string,
+        candidates: readonly NormalizedTransactionCandidate[]
+    ): Promise<MemoLineLearning> {
+        return await resolveMemoLineLearning(
+            accountId,
+            candidates,
+            this.counterpartyRuleRepository
+        );
+    }
+
     // Self-Learning first, then the account's Custom Import Rules on top
     // (see withCustomImportRules).
     private async enrichLearnedRules(
@@ -1100,6 +1370,7 @@ export class ImportService {
     ): Promise<
         EnrichedCandidatesResult & {
             customRuleState: CustomRulePreviewState;
+            learnedMemoDirections: Map<number, MemoDirection>;
         }
     > {
         const learned =
@@ -1113,7 +1384,7 @@ export class ImportService {
 
         // A learned category is checked against the row's Credit/Debit
         // side exactly like a custom rule's (withoutLockedCategories).
-        return withCustomImportRules(
+        const withCustomRules = withCustomImportRules(
             {
                 ...learned,
                 candidates: withoutLockedCategories(learned.candidates, locks),
@@ -1121,6 +1392,12 @@ export class ImportService {
             await this.loadCustomRules(accountId),
             locks
         );
+
+        return {
+            ...withCustomRules,
+            learnedMemoDirections:
+                learned.learnedMemoDirections ?? new Map(),
+        };
     }
 
     // The account's category direction locks, so a custom rule never
@@ -1467,6 +1744,18 @@ export class ImportService {
                               )
                             : undefined
                     );
+
+                    // An included memo line (it only reaches here when the
+                    // user explicitly included it - see importCandidates)
+                    // also learns the Income/Expense chosen for it, beside
+                    // its memo rule (see learnMemoLineDirection).
+                    if (isMemoLine(candidate)) {
+                        await learnMemoLineDirection(
+                            this.counterpartyRuleRepository,
+                            batch.accountId,
+                            candidate
+                        );
+                    }
                 }
             } catch (learnError) {
                 console.error(

@@ -1,15 +1,24 @@
 import { useMemo, type ReactNode } from "react";
 import { Eye, Pencil, Trash2 } from "lucide-react";
 
-import { useMoneyFormatter } from "@/core/formatting";
+import {
+    useDateFormatter,
+    useMoneyFormatter,
+} from "@/core/formatting";
 
 import type { Budget } from "../types";
 import type { BudgetSpendingSummary } from "../services";
 import {
+    budgetActiveStatusLabel,
     buildBudgetReportRows,
+    INCLUDES_SUBCATEGORIES_LABEL,
+    describeBudgetRowPeriod,
+    DEFAULT_BUDGET_STATUS_FILTER,
     filterBudgetReportRows,
+    filterBudgetReportRowsByStatus,
     formatPercentUsed,
     type BudgetReportRow,
+    type BudgetStatusFilter,
     type BudgetStatusKey,
     type BudgetViewMode,
 } from "../services";
@@ -30,8 +39,18 @@ export interface BudgetMonthReportProps {
      */
     viewMode?: BudgetViewMode;
     categoryNameById: Map<string, string>;
+    /**
+     * entity id -> name (Phase A3): each row shows its budget's business
+     * entity, or "Personal Finance" for none.
+     */
+    businessEntityNameById?: ReadonlyMap<string, string>;
     budgetsById: Map<string, Budget>;
     search: string;
+    /**
+     * Active / Inactive row filter (Phase A2). Defaults to "all": inactive
+     * budgets stay listed, marked Inactive, and never count in the totals.
+     */
+    statusFilter?: BudgetStatusFilter;
     onView: (budget: Budget) => void;
     onEdit: (budget: Budget) => void;
     onDelete: (budget: Budget) => void;
@@ -59,33 +78,52 @@ export function BudgetMonthReport({
     monthLabel,
     viewMode = "month",
     categoryNameById,
+    businessEntityNameById,
     budgetsById,
     search,
+    statusFilter = DEFAULT_BUDGET_STATUS_FILTER,
     onView,
     onEdit,
     onDelete,
     onAddBudget,
 }: BudgetMonthReportProps) {
     const formatMoney = useMoneyFormatter();
+    const formatDate = useDateFormatter();
 
     const money = (value: number) =>
         formatMoney(value, currencyCode);
 
+    // Active rows first, then the inactive ones (Phase A2).
     const rows = useMemo(
         () =>
             buildBudgetReportRows(
                 summary,
-                categoryNameById
+                categoryNameById,
+                {
+                    includeInactive: true,
+                    businessEntityNameById,
+                }
             ),
-        [summary, categoryNameById]
+        [summary, categoryNameById, businessEntityNameById]
     );
 
     const visibleRows = useMemo(
-        () => filterBudgetReportRows(rows, search),
-        [rows, search]
+        () =>
+            filterBudgetReportRows(
+                filterBudgetReportRowsByStatus(
+                    rows,
+                    statusFilter
+                ),
+                search
+            ),
+        [rows, statusFilter, search]
     );
 
     const hasBudgets = rows.length > 0;
+
+    const inactiveCount = rows.filter(
+        row => !row.isActive
+    ).length;
 
     return (
         <section className="rounded-2xl border border-slate-100 bg-white">
@@ -173,6 +211,17 @@ export function BudgetMonthReport({
                             (included in unbudgeted)
                         </span>
                     </span>
+
+                    {inactiveCount > 0 && (
+                        <span>
+                            {inactiveCount} inactive{" "}
+                            {inactiveCount === 1
+                                ? "budget is"
+                                : "budgets are"}{" "}
+                            listed for reference and not
+                            included in these totals.
+                        </span>
+                    )}
                 </div>
             </div>
 
@@ -181,7 +230,7 @@ export function BudgetMonthReport({
                 <div className="flex flex-col items-center gap-3 px-5 py-12 text-center">
                     <p className="text-sm text-slate-500">
                         {viewMode === "all"
-                            ? "No active budgets"
+                            ? "No budgets"
                             : `No budgets in ${monthLabel}`}
                         {showCurrencyHeading &&
                         currencyCode
@@ -219,8 +268,11 @@ export function BudgetMonthReport({
                 visibleRows.length === 0 && (
                     <div className="flex min-h-[140px] items-center justify-center">
                         <p className="text-sm text-slate-400">
-                            No budgets match your
-                            search.
+                            {statusFilter === "all"
+                                ? "No budgets match your search."
+                                : `No ${budgetActiveStatusLabel(
+                                      statusFilter === "active"
+                                  ).toLowerCase()} budgets match the current filters.`}
                         </p>
                     </div>
                 )}
@@ -272,6 +324,9 @@ export function BudgetMonthReport({
                                                 }
                                                 money={
                                                     money
+                                                }
+                                                formatDate={
+                                                    formatDate
                                                 }
                                                 onView={
                                                     onView
@@ -356,6 +411,7 @@ function BudgetRow({
     row,
     budget,
     money,
+    formatDate,
     onView,
     onEdit,
     onDelete,
@@ -363,23 +419,83 @@ function BudgetRow({
     row: BudgetReportRow;
     budget: Budget | undefined;
     money: (value: number) => string;
+    formatDate: (value: Date) => string;
     onView: (budget: Budget) => void;
     onEdit: (budget: Budget) => void;
     onDelete: (budget: Budget) => void;
 }) {
+    const periodCaption = describeBudgetRowPeriod(
+        row,
+        formatDate
+    );
+
     return (
-        <tr className="border-b border-slate-100 last:border-b-0">
+        <tr
+            data-budget-status={
+                row.isActive ? "active" : "inactive"
+            }
+            className={
+                "border-b border-slate-100 last:border-b-0" +
+                (row.isActive ? "" : " bg-slate-50/60")
+            }
+        >
             <td className="px-5 py-4">
-                <div className="text-sm font-medium text-slate-900">
-                    {row.budgetName}
+                <div className="flex items-center gap-2">
+                    <span
+                        className={
+                            "text-sm font-medium " +
+                            (row.isActive
+                                ? "text-slate-900"
+                                : "text-slate-500")
+                        }
+                    >
+                        {row.budgetName}
+                    </span>
+
+                    <span
+                        className={
+                            "inline-flex rounded-md border px-1.5 py-0.5 text-[11px] font-semibold " +
+                            (row.isActive
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-slate-300 bg-white text-slate-500")
+                        }
+                    >
+                        {budgetActiveStatusLabel(
+                            row.isActive
+                        )}
+                    </span>
                 </div>
 
-                <div className="mt-1 text-xs text-slate-400">
-                    {row.categoryLabel}
-                    {row.isOverallBudget
-                        ? " · overall"
-                        : ""}
+                <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-slate-400">
+                    <span data-budget-category>
+                        {row.categoryLabel}
+                        {row.isOverallBudget
+                            ? " · overall"
+                            : ""}
+                        {row.includeChildCategories
+                            ? ` · ${INCLUDES_SUBCATEGORIES_LABEL}`
+                            : ""}
+                    </span>
+
+                    {row.businessEntityLabel && (
+                        <span
+                            data-budget-entity
+                            title="Business entity"
+                            className="inline-flex rounded border border-slate-200 bg-white px-1.5 py-px text-[11px] font-medium text-slate-600"
+                        >
+                            {row.businessEntityLabel}
+                        </span>
+                    )}
                 </div>
+
+                {periodCaption && (
+                    <div
+                        data-budget-period
+                        className="mt-0.5 text-xs text-slate-500"
+                    >
+                        {periodCaption}
+                    </div>
+                )}
             </td>
 
             <td className="px-5 py-4 text-right text-sm text-slate-700">
@@ -419,7 +535,11 @@ function BudgetRow({
                 <span
                     className={
                         "inline-flex rounded-full px-2.5 py-1 text-xs font-semibold " +
-                        STATUS_CLASSES[row.status.key]
+                        // An inactive budget's spending status is for
+                        // reference only - never shown as an alert.
+                        (row.isActive
+                            ? STATUS_CLASSES[row.status.key]
+                            : "bg-slate-100 text-slate-500")
                     }
                 >
                     {row.status.label}
@@ -447,7 +567,11 @@ function BudgetRow({
                             budget && onEdit(budget)
                         }
                         disabled={!budget}
-                        title="Edit budget"
+                        title={
+                            row.isActive
+                                ? "Edit budget"
+                                : "Edit or reactivate budget"
+                        }
                         aria-label={`Edit ${row.budgetName}`}
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40"
                     >

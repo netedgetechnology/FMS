@@ -1,0 +1,69 @@
+{
+  "source": "Synthetic credit-card statement: single Amount column with trailing C/D markers, no running balance, and a printed code legend (C=Credit ; D=Debit; ... M=Monthly Installments). The instalment row ends in M instead of C/D: by the statement's own legend it is neither a debit nor a credit (a memo line the statement leaves out of its balance arithmetic), so its type stays null and it carries statementCode M with memo true. Its interest and tax are separate D rows.",
+  "importType": "CREDIT_CARD_PDF",
+  "features": [
+    "amount-only",
+    "single-letter-cd-marker",
+    "statement-code-legend",
+    "memo-instalment-code",
+    "no-balance"
+  ],
+  "expect": {
+    "validationErrors": 1,
+    "balanceReconciliation": {
+      "checkedRows": 0,
+      "mismatches": 0
+    },
+    "rows": [
+      {
+        "date": "2026-04-01",
+        "type": "income",
+        "amount": 20000,
+        "balance": null,
+        "statementCode": null
+      },
+      {
+        "date": "2026-04-05",
+        "type": "income",
+        "amount": 10,
+        "balance": null,
+        "statementCode": null
+      },
+      {
+        "date": "2026-04-13",
+        "type": "expense",
+        "amount": 2450,
+        "balance": null,
+        "description": "ONLINE STORE PURCHASE CITY IN",
+        "statementCode": null
+      },
+      {
+        "date": "2026-04-15",
+        "type": null,
+        "amount": 5250.4,
+        "balance": null,
+        "description": "FP EMI 09/09(EXCL TAX 23.75)",
+        "statementCode": {
+          "code": "M",
+          "meaning": "Monthly Installments",
+          "memo": true
+        }
+      },
+      {
+        "date": "2026-04-15",
+        "type": "expense",
+        "amount": 65.2,
+        "balance": null,
+        "description": "INTEREST ON EMI",
+        "statementCode": null
+      },
+      {
+        "date": "2026-04-15",
+        "type": "expense",
+        "amount": 11.74,
+        "balance": null,
+        "statementCode": null
+      }
+    ]
+  }
+}

@@ -40,6 +40,10 @@ function getDefaultValues(
         currencyId: plan.currencyId,
         targetAmount: plan.targetAmount,
         goalId: plan.goalId ?? "",
+        // Opening Edit preserves the saved ownership exactly; an
+        // Unclassified plan opens with nothing chosen.
+        financeType: plan.financeType ?? "",
+        businessEntityId: plan.businessEntityId ?? "",
         notes: plan.notes ?? "",
         status: plan.status,
     };
@@ -147,6 +151,10 @@ export function EditFinancialPlanDialog({
                         submitLabel="Save Changes"
                         existingComponents={
                             existingComponents
+                        }
+                        allowUnclassified={
+                            plan.financeType === null ||
+                            plan.financeType === undefined
                         }
                         onSubmit={handleSubmit}
                         onCancel={() =>

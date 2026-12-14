@@ -70,6 +70,8 @@ function baseCreate(
         currencyId: "currency-inr",
         targetAmount: 5000000,
         goalId: null,
+        financeType: "PERSONAL",
+        businessEntityId: null,
         notes: null,
         status: "ACTIVE",
         ...overrides,
@@ -91,6 +93,8 @@ function makePlan(
         currencyId: "currency-inr",
         targetAmount: 5000000,
         goalId: null,
+        financeType: null,
+        businessEntityId: null,
         notes: null,
         status: "ACTIVE",
         createdAt: "2026-09-01T00:00:00.000Z",
@@ -141,6 +145,7 @@ function createService(options: {
     currencies?: Currency[];
     goals?: FinancialGoal[];
     components?: FinancialPlanComponent[];
+    entities?: { id: string; isActive: boolean }[];
 }) {
     const store: FinancialPlan[] = (
         options.plans ?? []
@@ -159,6 +164,14 @@ function createService(options: {
 
     const created: FinancialPlan[] = [];
     const updated: UpdateFinancialPlanRequest[] = [];
+    const ownershipWrites: {
+        id: string;
+        financeType: string | null;
+        businessEntityId: string | null;
+    }[] = [];
+    const entitiesById = new Map(
+        (options.entities ?? []).map(entity => [entity.id, entity])
+    );
     const deleted: string[] = [];
     const componentsClearedFor: string[] = [];
     const componentListCalls: string[] = [];
@@ -190,8 +203,31 @@ function createService(options: {
             async delete(id: string) {
                 deleted.push(id);
             },
+            async setOwnership(
+                id: string,
+                ownership: {
+                    financeType: string | null;
+                    businessEntityId: string | null;
+                }
+            ) {
+                ownershipWrites.push({ id, ...ownership });
+            },
         },
     });
+
+    Object.defineProperty(
+        service,
+        "businessEntityRepository",
+        {
+            value: {
+                // Like BusinessEntityRepository.getById: soft-deleted
+                // entities are simply absent.
+                async getById(id: string) {
+                    return entitiesById.get(id) ?? null;
+                },
+            },
+        }
+    );
 
     Object.defineProperty(
         service,
@@ -244,6 +280,7 @@ function createService(options: {
         deleted,
         componentsClearedFor,
         componentListCalls,
+        ownershipWrites,
         store,
     };
 }
@@ -457,6 +494,20 @@ describe("FinancialPlanService.update", () => {
         });
 
         expect(componentsClearedFor).toEqual([]);
+    });
+
+    it("editing a plan without touching Linked Goal keeps its goal_id", async () => {
+        const { service, updated } = createService({
+            plans: [makePlan({ id: "plan-1", goalId: "goal-1" })],
+            goals: [goal({ id: "goal-1" })],
+        });
+
+        await service.update({
+            id: "plan-1",
+            ...baseCreate({ name: "Renamed", goalId: "goal-1" }),
+        });
+
+        expect(updated[0].goalId).toBe("goal-1");
     });
 
     it("updates a valid plan", async () => {
@@ -938,5 +989,255 @@ describe("FinancialPlanService.setStatus (Phase 6 archive / restore)", () => {
         );
         // no plan_type change -> no component fetch
         expect(componentListCalls).toEqual([]);
+    });
+});
+
+describe("FinancialPlanService - Finance Type / Business Entity ownership", () => {
+    const entities = [
+        { id: "ent-active", isActive: true },
+        { id: "ent-inactive", isActive: false },
+    ];
+
+    it("a new plan must be Personal or Business", async () => {
+        const { service, created } = createService({ entities });
+
+        await expect(
+            service.create(baseCreate({ financeType: null }))
+        ).rejects.toThrow(/Finance Type is required/);
+        await expect(
+            service.create(baseCreate({ financeType: "" }))
+        ).rejects.toThrow(/Finance Type is required/);
+        await expect(
+            service.create(
+                baseCreate({ financeType: "FAMILY" as never })
+            )
+        ).rejects.toThrow(/Personal or Business/);
+        expect(created).toHaveLength(0);
+    });
+
+    it("creates a Personal plan with a null Business Entity", async () => {
+        const { service, created } = createService({ entities });
+
+        await service.create(
+            baseCreate({ financeType: "PERSONAL", businessEntityId: "" })
+        );
+
+        expect(created[0]).toMatchObject({
+            financeType: "PERSONAL",
+            businessEntityId: null,
+        });
+    });
+
+    it("refuses a Personal plan that carries a Business Entity", async () => {
+        const { service } = createService({ entities });
+
+        await expect(
+            service.create(
+                baseCreate({
+                    financeType: "PERSONAL",
+                    businessEntityId: "ent-active",
+                })
+            )
+        ).rejects.toThrow(/Personal plan can't have a Business Entity/);
+    });
+
+    it("creates a Business plan only with a live, active Business Entity", async () => {
+        const { service, created } = createService({ entities });
+
+        await expect(
+            service.create(baseCreate({ financeType: "BUSINESS" }))
+        ).rejects.toThrow(/Select the Business Entity/);
+        await expect(
+            service.create(
+                baseCreate({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-deleted",
+                })
+            )
+        ).rejects.toThrow(/no longer exists/);
+        await expect(
+            service.create(
+                baseCreate({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-inactive",
+                })
+            )
+        ).rejects.toThrow(/inactive/);
+
+        await service.create(
+            baseCreate({
+                financeType: "BUSINESS",
+                businessEntityId: "ent-active",
+            })
+        );
+        expect(created).toHaveLength(1);
+        expect(created[0]).toMatchObject({
+            financeType: "BUSINESS",
+            businessEntityId: "ent-active",
+        });
+    });
+
+    it("an Unclassified legacy plan may be edited and stay Unclassified", async () => {
+        const { service, updated } = createService({
+            plans: [makePlan({ financeType: null, businessEntityId: null })],
+            entities,
+        });
+
+        await service.update({
+            ...baseCreate({ financeType: "" }),
+            id: "plan-1",
+            name: "Renamed",
+        });
+
+        expect(updated[0]).toMatchObject({
+            name: "Renamed",
+            financeType: null,
+            businessEntityId: null,
+        });
+    });
+
+    it("a classified plan can never be made Unclassified again", async () => {
+        const { service, updated } = createService({
+            plans: [makePlan({ financeType: "PERSONAL" })],
+            entities,
+        });
+
+        await expect(
+            service.update({
+                ...baseCreate({ financeType: null }),
+                id: "plan-1",
+            })
+        ).rejects.toThrow(/can't be made Unclassified/);
+        expect(updated).toHaveLength(0);
+    });
+
+    it("Business -> Personal clears the entity; Personal -> Business needs one", async () => {
+        const business = createService({
+            plans: [
+                makePlan({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-active",
+                }),
+            ],
+            entities,
+        });
+        await business.service.update({
+            ...baseCreate({
+                financeType: "PERSONAL",
+                businessEntityId: null,
+            }),
+            id: "plan-1",
+        });
+        expect(business.updated[0]).toMatchObject({
+            financeType: "PERSONAL",
+            businessEntityId: null,
+        });
+
+        const personal = createService({
+            plans: [makePlan({ financeType: "PERSONAL" })],
+            entities,
+        });
+        await expect(
+            personal.service.update({
+                ...baseCreate({ financeType: "BUSINESS" }),
+                id: "plan-1",
+            })
+        ).rejects.toThrow(/Select the Business Entity/);
+    });
+
+    it("editing keeps a saved entity that was deactivated later, but can't newly pick an inactive one", async () => {
+        const kept = createService({
+            plans: [
+                makePlan({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-inactive",
+                }),
+            ],
+            entities,
+        });
+        await kept.service.update({
+            ...baseCreate({
+                financeType: "BUSINESS",
+                businessEntityId: "ent-inactive",
+            }),
+            id: "plan-1",
+        });
+        expect(kept.updated[0]).toMatchObject({
+            businessEntityId: "ent-inactive",
+        });
+
+        const moved = createService({
+            plans: [makePlan({ financeType: "PERSONAL" })],
+            entities,
+        });
+        await expect(
+            moved.service.update({
+                ...baseCreate({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-inactive",
+                }),
+                id: "plan-1",
+            })
+        ).rejects.toThrow(/inactive/);
+    });
+
+    it("archive / restore carries the stored ownership through unchanged", async () => {
+        const { service, updated } = createService({
+            plans: [
+                makePlan({
+                    financeType: "BUSINESS",
+                    businessEntityId: "ent-active",
+                }),
+            ],
+            entities,
+        });
+
+        await service.setStatus("plan-1", "ARCHIVED");
+
+        expect(updated[0]).toMatchObject({
+            status: "ARCHIVED",
+            financeType: "BUSINESS",
+            businessEntityId: "ent-active",
+        });
+    });
+
+    it("setOwnership assigns ownership ONLY, through the narrow repository write", async () => {
+        const { service, updated, ownershipWrites } = createService({
+            plans: [makePlan({ financeType: null, businessEntityId: null })],
+            entities,
+        });
+
+        await service.setOwnership("plan-1", {
+            financeType: "BUSINESS",
+            businessEntityId: "ent-active",
+        });
+
+        expect(ownershipWrites).toEqual([
+            {
+                id: "plan-1",
+                financeType: "BUSINESS",
+                businessEntityId: "ent-active",
+            },
+        ]);
+        // No full-row rewrite: targets, dates, goal, components untouched.
+        expect(updated).toHaveLength(0);
+    });
+
+    it("setOwnership refuses an empty choice, a Business plan without an entity, and a missing plan", async () => {
+        const { service, ownershipWrites } = createService({
+            plans: [makePlan({ financeType: null, businessEntityId: null })],
+            entities,
+        });
+
+        await expect(
+            service.setOwnership("plan-1", { financeType: "" })
+        ).rejects.toThrow(/Choose Personal or Business/);
+        await expect(
+            service.setOwnership("plan-1", { financeType: "BUSINESS" })
+        ).rejects.toThrow(/Select the Business Entity/);
+        await expect(
+            service.setOwnership("missing", { financeType: "PERSONAL" })
+        ).rejects.toThrow(/no longer exists/);
+        expect(ownershipWrites).toHaveLength(0);
     });
 });

@@ -250,6 +250,7 @@ export function EditTransactionDialog({
                             transaction.type,
                             transaction.transferDirection ?? null
                         )}
+                        transactionId={transaction.id}
                     />
                 </div>
             </DialogContent>

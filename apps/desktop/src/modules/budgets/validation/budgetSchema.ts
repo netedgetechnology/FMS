@@ -48,6 +48,11 @@ export const budgetSchema = z.object({
         .max(100, "Alert threshold cannot exceed 100%."),
 
     isActive: z.boolean(),
+
+    // Phase A3 (D6): a category budget may also count its
+    // subcategories. Optional so older callers default to false (own
+    // category only); ignored for an overall budget.
+    includeChildCategories: z.boolean().optional(),
 }).superRefine((values, context) => {
     if (
         values.periodType === "CUSTOM" &&

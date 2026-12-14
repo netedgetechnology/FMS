@@ -1,5 +1,3 @@
-import { useEffect, useState } from "react";
-
 import {
     Area,
     AreaChart,
@@ -15,52 +13,39 @@ import { useMoneyFormatter } from "@/core/formatting";
 
 import {
     DashboardService,
-    DEFAULT_DASHBOARD_PERIOD,
-    resolveDashboardPeriod,
     type CashFlowPoint,
-    type DashboardPeriod,
 } from "../../services";
 import { PeriodSelect } from "../common/PeriodSelect";
+import { useCardPeriod } from "./cardPeriod";
 
 interface CashFlowCardProps {
-    data: CashFlowPoint[];
+    data: CashFlowPoint[];    /** The main Dashboard range's data is still loading. */
+    loading?: boolean;
+    /** Changes whenever the main Dashboard range changes. */
+    rangeKey?: string;
 }
 
 export function CashFlowCard({
     data,
+    loading = false,
+    rangeKey = "",
 }: CashFlowCardProps) {
     const formatMoney = useMoneyFormatter();
 
-    const [period, setPeriod] = useState<DashboardPeriod>(
-        DEFAULT_DASHBOARD_PERIOD,
-    );
-
-    const [fetched, setFetched] = useState<CashFlowPoint[] | null>(
-        null,
-    );
-
-    useEffect(() => {
-        let active = true;
-
-        new DashboardService()
-            .getCashFlow(resolveDashboardPeriod(period))
-            .then((result) => {
-                if (active) {
-                    setFetched(result);
-                }
-            })
-            .catch(() => {
-                if (active) {
-                    setFetched([]);
-                }
-            });
-
-        return () => {
-            active = false;
-        };
-    }, [period]);
-
-    const series = fetched ?? data;
+    // Follows the main Dashboard range unless this card's own period
+    // filter overrides it (see cardPeriod.ts).
+    const {
+        period,
+        setPeriod,
+        data: series,
+        loading: periodLoading,
+    } = useCardPeriod<CashFlowPoint>({
+        dashboardData: data,
+        dashboardLoading: loading,
+        rangeKey,
+        fetchPeriod: range =>
+            new DashboardService().getCashFlow(range),
+    });
 
     const formatAxisMoney = (value: number) => {
         if (value === 0) {
@@ -72,7 +57,11 @@ export function CashFlowCard({
         return `${formatted}k`;
     };
     return (
-        <Card className="h-full rounded-[20px] bg-white p-6 shadow-sm">
+        <Card
+            className="h-full rounded-[20px] bg-white p-6 shadow-sm"
+            aria-busy={periodLoading}
+            data-testid="cash-flow-card"
+        >
 
             <div className="flex items-start justify-between">
 
@@ -116,7 +105,12 @@ export function CashFlowCard({
 
             </div>
 
-            <div className="mt-8 h-[215px]">
+            {/* Dimmed while a new range loads - never shown as current. */}
+            <div
+                className={`mt-8 h-[215px] transition-opacity ${
+                    periodLoading ? "opacity-40" : ""
+                }`}
+            >
 
                 <ResponsiveContainer
                     width="100%"

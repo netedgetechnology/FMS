@@ -140,6 +140,8 @@ const HEADER_RULES: HeaderRule[] = [
             "txn_type",
             "dr cr",
             "dr/cr",
+            "cr dr",
+            "cr/dr",
             "debit credit",
             "debit/credit",
         ],
@@ -254,6 +256,40 @@ function findMatchingRules(
     );
 }
 
+// Classifies a single header cell against the same exact-name rules and
+// fallback patterns detectCsvColumns uses - exported so table detection
+// (see transactionTableDetector.ts) can recognize a transaction header row
+// with exactly the vocabulary that will later map its columns.
+export function classifyColumnHeader(
+    header: string
+): DetectedColumn | null {
+    if (!header.trim()) {
+        return null;
+    }
+
+    return (
+        assignDetection(
+            header,
+            findMatchingRules(header)
+        ) ?? detectFallbackColumn(header)
+    );
+}
+
+// Within one confidence level, a transaction/posting date is preferred
+// over a value date (e.g. "Transaction Date" + "Value Date", both exact
+// matches): the transaction date is when the entry happened, the value
+// date only when interest/funds settled. A higher-confidence value date
+// still wins over a lower-confidence fallback date match, exactly as
+// before.
+function detectionPreference(
+    detection: DetectedColumn
+): number {
+    return detection.field === "date" &&
+        /\bvalue\b/i.test(detection.header)
+        ? 1
+        : 0;
+}
+
 function assignDetection(
     header: string,
     rules: HeaderRule[]
@@ -336,7 +372,9 @@ export function detectCsvColumns(
         const sorted = [...candidates].sort(
             (a, b) =>
                 CONFIDENCE_RANK[b.confidence] -
-                CONFIDENCE_RANK[a.confidence]
+                    CONFIDENCE_RANK[a.confidence] ||
+                detectionPreference(a) -
+                    detectionPreference(b)
         );
 
         const winner = sorted[0];
@@ -348,7 +386,9 @@ export function detectCsvColumns(
         const tiedAtTop = sorted.filter(
             candidate =>
                 candidate.confidence ===
-                winner.confidence
+                    winner.confidence &&
+                detectionPreference(candidate) ===
+                    detectionPreference(winner)
         );
 
         if (tiedAtTop.length > 1) {

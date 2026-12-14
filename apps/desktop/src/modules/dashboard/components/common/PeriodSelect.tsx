@@ -4,6 +4,10 @@ import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 
 import type { DashboardPeriod } from "../../services";
+import {
+    FOLLOW_DASHBOARD_RANGE,
+    type CardPeriod,
+} from "../charts/cardPeriod";
 
 export const PERIOD_LABELS: Record<DashboardPeriod, string> = {
     "7d": "7 Days",
@@ -19,10 +23,23 @@ export const PERIOD_LABELS: Record<DashboardPeriod, string> = {
     last12Months: "Last 12 Months",
 };
 
+/** The default: follow the main Dashboard date range. */
+export const DASHBOARD_RANGE_LABEL = "Dashboard range";
+
+function periodLabel(value: CardPeriod): string {
+    return value === FOLLOW_DASHBOARD_RANGE
+        ? DASHBOARD_RANGE_LABEL
+        : PERIOD_LABELS[value];
+}
+
 const GROUPS: {
     label: string;
-    options: DashboardPeriod[];
+    options: CardPeriod[];
 }[] = [
+    {
+        label: "Dashboard",
+        options: [FOLLOW_DASHBOARD_RANGE],
+    },
     {
         label: "By day",
         options: ["7d", "30d", "60d", "90d", "180d", "365d"],
@@ -40,8 +57,8 @@ const GROUPS: {
 ];
 
 interface PeriodSelectProps {
-    value: DashboardPeriod;
-    onChange: (value: DashboardPeriod) => void;
+    value: CardPeriod;
+    onChange: (value: CardPeriod) => void;
     triggerClassName?: string;
 }
 
@@ -83,7 +100,7 @@ export function PeriodSelect({
                     "flex h-9 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700"
                 }
             >
-                {PERIOD_LABELS[value]}
+                {periodLabel(value)}
                 <ChevronDown size={16} />
             </button>
 
@@ -129,7 +146,7 @@ export function PeriodSelect({
                                                     : "text-slate-600 hover:bg-slate-50"
                                             }`}
                                         >
-                                            {PERIOD_LABELS[option]}
+                                            {periodLabel(option)}
 
                                             {value === option && (
                                                 <Check className="h-4 w-4" />

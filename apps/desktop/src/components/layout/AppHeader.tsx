@@ -1,12 +1,12 @@
 import { useState } from "react";
 import {
-    IconBell,
     IconSearch,
 } from "@tabler/icons-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { getCurrencySymbol, useDisplaySettings } from "@/core/formatting";
+import { BudgetAlertsBell } from "@/modules/budgets/components/BudgetAlertsBell";
 
 function todayLabel(): string {
     return new Date().toLocaleDateString("en-GB", {
@@ -64,13 +64,8 @@ export default function AppHeader() {
                     </span>
                 </Button>
 
-                <Button
-                    variant="outline"
-                    size="icon"
-                    className="h-11 w-11 rounded-xl border-transparent"
-                >
-                    <IconBell size={20} />
-                </Button>
+                {/* Phase B3: budget alerts (sonner toasts + this list). */}
+                <BudgetAlertsBell />
 
                 <div
                     className="flex h-11 items-center rounded-xl px-5 text-slate-600"

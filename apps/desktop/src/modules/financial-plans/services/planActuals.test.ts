@@ -42,6 +42,8 @@ function plan(
         currencyId: "INR",
         targetAmount: 1_000_000,
         goalId: null,
+        financeType: null,
+        businessEntityId: null,
         notes: null,
         status: "ACTIVE",
         createdAt: "2026-06-01T00:00:00.000Z",

@@ -2,13 +2,26 @@ import { z } from "zod";
 
 import {
     FINANCIAL_PLAN_STATUSES,
+    PLAN_FINANCE_TYPES,
     PLAN_PERIOD_TYPES,
     PLAN_TYPES,
     planTypeRequiresTarget,
 } from "../constants";
 import { isValidIsoDate } from "../services/financialPlanValidation";
 
-export const financialPlanSchema = z
+export interface FinancialPlanSchemaOptions {
+    /**
+     * True only when editing a legacy plan that is still Unclassified:
+     * the user may then save other changes and leave Finance Type empty.
+     * A new plan, or one already classified, must be Personal/Business.
+     */
+    allowUnclassified?: boolean;
+}
+
+export function buildFinancialPlanSchema(
+    options: FinancialPlanSchemaOptions = {}
+) {
+    return z
     .object({
         name: z
             .string()
@@ -66,11 +79,46 @@ export const financialPlanSchema = z
             .or(z.literal(""))
             .nullable(),
 
+        // Authoritative ownership (migration 058). "" = not chosen.
+        financeType: z
+            .enum(PLAN_FINANCE_TYPES)
+            .or(z.literal("")),
+
+        businessEntityId: z
+            .string()
+            .optional()
+            .or(z.literal(""))
+            .nullable(),
+
         notes: z.string().optional(),
 
         status: z.enum(FINANCIAL_PLAN_STATUSES),
     })
     .superRefine((values, context) => {
+        if (
+            values.financeType === "" &&
+            !options.allowUnclassified
+        ) {
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["financeType"],
+                message:
+                    "Finance Type is required. Choose Personal or Business.",
+            });
+        }
+
+        if (
+            values.financeType === "BUSINESS" &&
+            !(values.businessEntityId ?? "").trim()
+        ) {
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["businessEntityId"],
+                message:
+                    "Select the Business Entity that owns this plan.",
+            });
+        }
+
         const endDate = (
             values.endDate ?? ""
         ).trim();
@@ -120,6 +168,10 @@ export const financialPlanSchema = z
             });
         }
     });
+
+}
+
+export const financialPlanSchema = buildFinancialPlanSchema();
 
 export type FinancialPlanFormValues =
     z.infer<typeof financialPlanSchema>;

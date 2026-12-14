@@ -1,8 +1,21 @@
 import * as XLSX from "xlsx";
 
-import type { CsvDocument, CsvRow } from "../types";
+import type {
+    CsvDocument,
+    CsvRow,
+    SpreadsheetFileFormat,
+    TableCandidateSummary,
+    TableDetectionInfo,
+} from "../types";
 
 import { findHeaderRow } from "./tableDetector";
+
+import {
+    buildTableAtHeader,
+    detectTransactionTables,
+    isCompetingTable,
+    type DetectedTransactionTable,
+} from "./transactionTableDetector";
 
 import {
     decryptAgileWorkbook,
@@ -136,7 +149,21 @@ function cellToString(value: unknown): string {
     }
 
     if (value instanceof Date) {
-        return value.toISOString().slice(0, 10);
+        // SheetJS (cellDates) builds a date cell in LOCAL time, often a
+        // millisecond short of midnight (serial-to-date float error,
+        // e.g. 1 Aug 2026 -> 31 Jul 23:59:59.999 local). Round to the
+        // nearest second, then read the local calendar date.
+        // toISOString() would also convert to UTC and shift the date a
+        // day back anywhere east of UTC (e.g. IST).
+        const local = new Date(
+            Math.round(value.getTime() / 1000) * 1000
+        );
+
+        return [
+            String(local.getFullYear()),
+            String(local.getMonth() + 1).padStart(2, "0"),
+            String(local.getDate()).padStart(2, "0"),
+        ].join("-");
     }
 
     return String(value).trim();
@@ -172,12 +199,231 @@ export interface ExcelParseOptions {
     // Memory-only for the duration of this call - never stored on the
     // returned CsvDocument/workbook, never logged.
     password?: string;
+    // 1-based worksheet row the user chose as the transaction header
+    // (in `sheetName`, or the first sheet). Overrides detection.
+    headerRowNumber?: number;
+}
+
+// Thrown when the bytes are not a spreadsheet this parser can read
+// (e.g. a PDF or other binary renamed to .xls) - reported as a
+// limitation instead of being misread as text.
+export class UnsupportedSpreadsheetFormatError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "UnsupportedSpreadsheetFormatError";
+    }
+}
+
+function startsWithBytes(
+    bytes: Uint8Array,
+    signature: number[]
+): boolean {
+    return signature.every(
+        (byte, index) => bytes[index] === byte
+    );
+}
+
+// Identifies the workbook container from its content, never its file
+// extension: banks commonly serve SpreadsheetML (XML) or an HTML table
+// under a ".xls" name. Every format accepted here is one the installed
+// SheetJS build reads natively; anything else is rejected up front.
+export function detectSpreadsheetFormat(
+    content: ArrayBuffer
+): SpreadsheetFileFormat {
+    const bytes = new Uint8Array(
+        content,
+        0,
+        Math.min(content.byteLength, 4096)
+    );
+
+    if (bytes.length === 0) {
+        throw new UnsupportedSpreadsheetFormatError(
+            "The file is empty."
+        );
+    }
+
+    if (startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])) {
+        return "ooxml-zip";
+    }
+
+    if (
+        startsWithBytes(
+            bytes,
+            [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+        )
+    ) {
+        return "biff-cfb";
+    }
+
+    const utf16 =
+        startsWithBytes(bytes, [0xff, 0xfe])
+            ? "utf-16le"
+            : startsWithBytes(bytes, [0xfe, 0xff])
+              ? "utf-16be"
+              : null;
+
+    if (!utf16 && bytes.includes(0)) {
+        throw new UnsupportedSpreadsheetFormatError(
+            "This file is not a supported spreadsheet (Excel .xlsx/.xls, XML Spreadsheet, HTML table or delimited text)."
+        );
+    }
+
+    const text = new TextDecoder(utf16 ?? "utf-8")
+        .decode(bytes)
+        .replace(/^﻿/, "")
+        .trimStart()
+        .toLowerCase();
+
+    if (text.startsWith("%pdf")) {
+        throw new UnsupportedSpreadsheetFormatError(
+            "This file is a PDF, not a spreadsheet. Import it as a PDF statement instead."
+        );
+    }
+
+    if (
+        text.includes(
+            "urn:schemas-microsoft-com:office:spreadsheet"
+        )
+    ) {
+        return "spreadsheetml-xml";
+    }
+
+    if (/<(?:html|table)[\s>]/.test(text)) {
+        return "html-table";
+    }
+
+    if (text.startsWith("<?xml") || text.startsWith("<")) {
+        throw new UnsupportedSpreadsheetFormatError(
+            "This XML/markup file is not a spreadsheet format FinWea can read."
+        );
+    }
+
+    return "delimited-text";
+}
+
+interface SheetRows {
+    sheetName: string;
+    rows: string[][];
+    // Worksheet row number of rows[0].
+    firstRowNumber: number;
+}
+
+function readSheetRows(
+    workbook: XLSX.WorkBook,
+    sheetName: string
+): SheetRows {
+    const worksheet = workbook.Sheets[sheetName];
+
+    const firstRowNumber = worksheet?.["!ref"]
+        ? XLSX.utils.decode_range(worksheet["!ref"])
+              .s.r + 1
+        : 1;
+
+    const rawRows = worksheet
+        ? XLSX.utils.sheet_to_json<unknown[]>(
+              worksheet,
+              {
+                  header: 1,
+                  defval: "",
+                  raw: true,
+                  // Keeps rows[i] <-> worksheet row
+                  // (firstRowNumber + i) aligned.
+                  blankrows: true,
+              },
+          )
+        : [];
+
+    return {
+        sheetName,
+        rows: rawRows.map(row =>
+            row.map(cellToString)
+        ),
+        firstRowNumber,
+    };
+}
+
+interface LocatedTable {
+    sheet: SheetRows;
+    table: DetectedTransactionTable;
+}
+
+function summarize(
+    located: LocatedTable
+): TableCandidateSummary {
+    return {
+        sheetName: located.sheet.sheetName,
+        headerRowNumber:
+            located.sheet.firstRowNumber +
+            located.table.headerIndex,
+        headers: located.table.headers.filter(
+            header => header.trim()
+        ),
+        transactionRowCount:
+            located.table.transactionRowCount,
+        confidence: located.table.confidence,
+    };
+}
+
+// The pre-existing heuristic, kept only for sheets whose header names
+// aren't recognized at all: the row explaining the longest consistently
+// wide run of rows (see findHeaderRow), falling back to row 0. Its
+// result always requires the user's confirmation.
+function structuralTable(
+    sheet: SheetRows
+): DetectedTransactionTable {
+    const detection = findHeaderRow(
+        sheet.rows.map(trimTrailingEmpty)
+    );
+
+    const headerIndex =
+        detection?.headerIndex ?? 0;
+
+    const headers = sheet.rows[headerIndex] ?? [];
+
+    const bodyEndIndex =
+        detection?.bodyLength == null
+            ? sheet.rows.length
+            : Math.min(
+                  sheet.rows.length,
+                  headerIndex + 1 + detection.bodyLength
+              );
+
+    const bodyIndexes: number[] = [];
+
+    for (
+        let index = headerIndex + 1;
+        index < bodyEndIndex;
+        index += 1
+    ) {
+        if (
+            headers.some(
+                (_, column) =>
+                    (sheet.rows[index][column] ?? "") !== ""
+            )
+        ) {
+            bodyIndexes.push(index);
+        }
+    }
+
+    return {
+        headerIndex,
+        headers,
+        bodyIndexes,
+        transactionRowCount: 0,
+        lastIndex:
+            bodyIndexes[bodyIndexes.length - 1] ?? headerIndex,
+        confidence: "low",
+        score: 0,
+    };
 }
 
 export function parseExcel(
     content: ArrayBuffer,
     options: ExcelParseOptions = {},
 ): CsvDocument {
+    const fileFormat =
+        detectSpreadsheetFormat(content);
+
     const workbook = readWorkbook(
         content,
         {
@@ -191,82 +437,167 @@ export function parseExcel(
         throw new Error("The Excel workbook does not contain any sheets.");
     }
 
-    const sheetName =
-        options.sheetName ?? workbook.SheetNames[0];
-
-    const worksheet = workbook.Sheets[sheetName];
-
-    if (!worksheet) {
+    if (
+        options.sheetName !== undefined &&
+        !workbook.Sheets[options.sheetName]
+    ) {
         throw new Error(
-            `Excel sheet "${sheetName}" was not found.`,
+            `Excel sheet "${options.sheetName}" was not found.`,
         );
     }
 
-    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(
-        worksheet,
-        {
-            header: 1,
-            defval: "",
-            raw: true,
-        },
+    const sheets = workbook.SheetNames.map(name =>
+        readSheetRows(workbook, name)
     );
 
-    if (rawRows.length === 0) {
-        return {
-            headers: [],
-            rows: [],
-        };
-    }
+    // Sheets the result may come from: the requested one, or all.
+    const inScope = options.sheetName === undefined
+        ? sheets
+        : sheets.filter(
+              sheet =>
+                  sheet.sheetName === options.sheetName
+          );
 
-    const stringRows = rawRows.map(row =>
-        row.map(cellToString)
-    );
+    // Bank-generated exports surround the transaction table with
+    // account details, summaries and disclaimers, and may hold several
+    // sheets - never assume row 0 or sheet 0. Every recognizable
+    // transaction table in the workbook, strongest first (see
+    // transactionTableDetector.ts).
+    const located: LocatedTable[] = sheets
+        .flatMap(sheet =>
+            detectTransactionTables(sheet.rows).map(
+                table => ({ sheet, table })
+            )
+        )
+        .sort(
+            (a, b) => b.table.score - a.table.score
+        );
 
-    // Bank-generated Excel exports commonly prepend account metadata
-    // (name, address, statement period, ...) before the real
-    // transaction header row - never assume row 0 is the header. Reuses
-    // the exact same "find the row that best explains the longest
-    // consistent tabular run" heuristic parseCsv already relies on (see
-    // findHeaderRow/detectDelimiterAndHeader in tableDetector.ts) rather
-    // than a second, Excel-only implementation of that logic. Falls
-    // back to row 0, unbounded - the prior behavior - when no reliable
-    // tabular structure is found at all.
-    const detection = findHeaderRow(
-        stringRows.map(trimTrailingEmpty)
-    );
+    let chosen: LocatedTable | null = null;
+    let method: TableDetectionInfo["method"];
 
-    const headerIndex =
-        detection?.headerIndex ?? 0;
+    if (options.headerRowNumber !== undefined) {
+        const sheet = inScope[0];
+        const headerIndex =
+            options.headerRowNumber -
+            sheet.firstRowNumber;
 
-    const headers = stringRows[headerIndex];
+        if (
+            !Number.isInteger(headerIndex) ||
+            headerIndex < 0 ||
+            headerIndex >= sheet.rows.length
+        ) {
+            throw new Error(
+                `Row ${options.headerRowNumber} is not in sheet "${sheet.sheetName}".`,
+            );
+        }
 
-    // Bounds the transaction body to the contiguous run right after the
-    // header (mirrors parseCsv's bodyEndIndex) so trailing non-tabular
-    // content - a "Charge breakup" mini table, a legend, disclaimers -
-    // is never treated as transaction rows either.
-    const bodyEndIndex =
-        detection?.bodyLength == null
-            ? stringRows.length
-            : Math.min(
-                  stringRows.length,
-                  headerIndex + 1 + detection.bodyLength
-              );
-
-    const documentRows: CsvRow[] = stringRows
-        .slice(headerIndex + 1, bodyEndIndex)
-        .map((row, index) => ({
-            rowNumber: headerIndex + index + 2,
-            values: headers.map((_, columnIndex) =>
-                row[columnIndex] ?? "",
+        chosen = {
+            sheet,
+            table: buildTableAtHeader(
+                sheet.rows,
+                headerIndex
             ),
-        }))
-        .filter(row =>
-            row.values.some(value => value !== ""),
-        );
+        };
+        method = "user";
+    } else {
+        chosen =
+            located.find(candidate =>
+                inScope.includes(candidate.sheet)
+            ) ?? null;
+        method = "vocabulary";
+    }
+
+    if (!chosen) {
+        const sheet = inScope[0];
+
+        if (sheet.rows.length === 0) {
+            return {
+                headers: [],
+                rows: [],
+            };
+        }
+
+        chosen = {
+            sheet,
+            table: structuralTable(sheet),
+        };
+        method = "structure";
+    }
+
+    const { sheet, table } = chosen;
+
+    const rows: CsvRow[] = table.bodyIndexes.map(
+        index => ({
+            rowNumber: sheet.firstRowNumber + index,
+            values: table.headers.map(
+                (_, column) =>
+                    sheet.rows[index][column] ?? "",
+            ),
+        })
+    );
+
+    const alternatives = located
+        .filter(
+            candidate =>
+                !(
+                    candidate.sheet === sheet &&
+                    candidate.table.headerIndex ===
+                        table.headerIndex
+                ) &&
+                candidate.table.transactionRowCount > 0
+        )
+        .slice(0, 5);
+
+    const chosenSummary = summarize(chosen);
+
+    const competing =
+        method === "vocabulary"
+            ? alternatives.find(
+                  candidate =>
+                      inScope.includes(candidate.sheet) &&
+                      isCompetingTable(
+                          table.transactionRowCount,
+                          candidate.table
+                              .transactionRowCount
+                      )
+              )
+            : undefined;
+
+    let reason: string | null = null;
+
+    if (method === "structure") {
+        reason =
+            "No transaction header (a date column and an amount, debit or credit column) was recognized. Choose the header row to use.";
+    } else if (
+        method === "vocabulary" &&
+        table.transactionRowCount === 0
+    ) {
+        reason =
+            "A transaction header was found, but no rows under it have both a date and an amount.";
+    } else if (competing) {
+        const other = summarize(competing);
+
+        reason = `Another table (sheet "${other.sheetName}", row ${other.headerRowNumber}, ${other.transactionRowCount} transaction rows) also looks like transactions. Confirm which one to import.`;
+    }
 
     return {
-        headers,
-        rows: documentRows,
+        headers: table.headers,
+        rows,
+        tableDetection: {
+            ...chosenSummary,
+            method,
+            bodyRowCount: rows.length,
+            firstBodyRowNumber:
+                rows[0]?.rowNumber ?? null,
+            lastBodyRowNumber:
+                rows[rows.length - 1]?.rowNumber ?? null,
+            requiresConfirmation: reason !== null,
+            reason,
+            alternatives:
+                alternatives.map(summarize),
+            fileFormat,
+        },
     };
 }
 

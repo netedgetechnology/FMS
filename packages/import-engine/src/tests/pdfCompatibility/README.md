@@ -78,6 +78,9 @@ summary totals: `{ "rows": 88, "income": 1882822.16, "expense": 1884633.65 }`.
 | `amount-single-letter-cd-marker-no-balance` | Amount + trailing `C`/`D`, no balance (credit card) |
 | `amount-cd-marker-foreign-currency-narration` | Credit card: original foreign-currency amount (`4.32 USD`) in the narration before the billed amount, no balance |
 | `amount-cd-marker-undated-fee-lines` | Credit card: fee/tax lines printed with no date under the row they belong to (they take its date), summary figures and footers between rows |
+| `amount-cd-marker-memo-instalment-code` | Credit card with a printed code legend (`C=Credit ; D=Debit; ... M=Monthly Installments`): the instalment row ends in `M`, a memo line (type `null`, `statementCode.memo` true) |
+| `amount-cd-marker-unknown-codes` | Same legend, rows ending in an undefined code (`X`) or a defined non-instalment code (`FP`, `T`): code kept, row left unresolved |
+| `amount-cd-marker-code-without-legend` | C/D markers but no code legend: a trailing `M` is not read as a code at all and the row stays unresolved |
 | `withdrawal-deposit-dash-placeholder-rupee` | `-` placeholders, attached `₹` |
 | `deposit-first-column-order-zero-filled` | Credit column printed before Debit |
 | `signed-amount-balance` | Signed amount (`-`, `+`, parentheses) + balance |

@@ -54,9 +54,11 @@ import {
     reapplyCustomImportRulesIfChanged,
 } from "../services";
 import { CustomRulesDialog } from "./CustomRulesDialog";
-import type {
-    CsvPreviewResultWithLearning,
-    ExcelPreviewResult,
+import {
+    withMemoLineLearning,
+    type CsvPreviewResultWithLearning,
+    type ExcelPreviewResult,
+    type MemoLineLearning,
 } from "../services/ImportService";
 import type {
     ImportBatch,
@@ -74,6 +76,7 @@ import { learningKeyForCandidate } from "../services/learningKey";
 import {
     affectedRowsToggleLabel,
     isPreviewRowVisible,
+    resolveImportCategoryGroups,
     resolveImportCategoryOptions,
     rowsWithCategoryOutsideScope,
 } from "./importCategoryOptions";
@@ -89,6 +92,10 @@ import {
 } from "@/core/accounting/transferClassification";
 import { ImportPreviewRow } from "./ImportPreviewRow";
 import { ImportProgressCounters } from "./ImportProgressCounters";
+import {
+    ImportTableDetectionPanel,
+    type ExcelTableSelection,
+} from "./ImportTableDetectionPanel";
 import { describeLoanImportPayments } from "./importLoanPaymentMessage";
 import { ImportLoanPaymentReview } from "./ImportLoanPaymentReview";
 import type { LoanImportPaymentForReview } from "@/modules/loans/services/LoanImportPaymentService";
@@ -103,6 +110,15 @@ import {
     toggleBalanceSkip,
     type BalanceReview,
 } from "./importBalanceReview";
+import {
+    effectiveSkippedRowNumbers,
+    includeMemoLine,
+    memoLineRowNumbers,
+    memoLineState,
+    setMemoLineDirection,
+    skipMemoLine,
+    withoutResolvedMemoLineErrors,
+} from "./importMemoLines";
 
 import type {
     CreateCustomImportRuleInput,
@@ -118,8 +134,10 @@ import {
     parseImportDraft,
     requiresDraftReplacementConfirmation,
     runImportWithDraft,
+    withRefreshedStatementCodes,
     type ImportDraftFileInfo,
     type ImportDraftSaveStatus,
+    type RestoredImportDraft,
 } from "./importDraft";
 import {
     ImportDraftBanner,
@@ -189,6 +207,11 @@ export interface PreviewOverrides {
     direction: Map<number, "income" | "expense">;
     amount: Map<number, number>;
     skipped: ReadonlySet<number>;
+    // Statement memo lines (see importMemoLines.ts) the user explicitly
+    // chose to include, after a double-counting warning. Every other memo
+    // line is skipped by default - that default is derived from the rows,
+    // never stored here.
+    includedMemoLines: ReadonlySet<number>;
 }
 
 export function createEmptyPreviewOverrides(): PreviewOverrides {
@@ -200,6 +223,7 @@ export function createEmptyPreviewOverrides(): PreviewOverrides {
         direction: new Map(),
         amount: new Map(),
         skipped: new Set(),
+        includedMemoLines: new Set(),
     };
 }
 
@@ -278,6 +302,67 @@ export function applyPreviewOverrides(
             amount: amountOverride ?? candidate.amount,
         };
     });
+}
+
+// A resumed draft with its memo lines' learning refreshed from the CURRENT
+// learned rules (see withMemoLineLearning): learned directions rebuilt,
+// learned Payee / Payment Type / Notes / Category applied to the preview
+// rows. Every user edit is kept, so a user edit always wins, and nothing
+// is included automatically. The one state change: a memo line the user
+// ALREADY included (after confirming the warning) but left without
+// Income/Expense gets the learned direction - exactly what that include
+// would have pre-filled had it been learned then (see
+// includeMemoLineWithLearnedDirection). A skipped memo line never gets
+// one. `learning` null (lookup failed) = unchanged.
+export function withRefreshedMemoLineLearning(
+    restored: RestoredImportDraft,
+    learning: MemoLineLearning | null
+): RestoredImportDraft {
+    const preview = withMemoLineLearning(restored.preview, learning);
+    const learnedDirections = preview.learnedMemoDirections;
+    const overrides = restored.state.overrides;
+
+    let direction: Map<number, "income" | "expense"> | null = null;
+
+    for (const rowNumber of overrides.includedMemoLines) {
+        const learned = learnedDirections?.get(rowNumber);
+
+        if (learned && !overrides.direction.has(rowNumber)) {
+            direction ??= new Map(overrides.direction);
+            direction.set(rowNumber, learned);
+        }
+    }
+
+    if (preview === restored.preview && !direction) {
+        return restored;
+    }
+
+    return {
+        ...restored,
+        preview,
+        state: direction
+            ? {
+                  ...restored.state,
+                  overrides: { ...overrides, direction },
+              }
+            : restored.state,
+    };
+}
+
+// The Import Preview's "Include anyway" (after the double-counting warning
+// was confirmed): includes the memo line and pre-fills the Income/Expense
+// learned for it, if any - never over a direction already chosen (see
+// includeMemoLine).
+export function includeMemoLineWithLearnedDirection(
+    overrides: PreviewOverrides,
+    learnedMemoDirections: ReadonlyMap<number, "income" | "expense"> | undefined,
+    rowNumber: number
+): PreviewOverrides {
+    return includeMemoLine(
+        overrides,
+        rowNumber,
+        learnedMemoDirections?.get(rowNumber)
+    );
 }
 
 // Keeps the previous object for every row whose values didn't change, so
@@ -836,7 +921,8 @@ export function hasManualPreviewOverride(
         overrides.categoryId.has(rowNumber) ||
         overrides.direction.has(rowNumber) ||
         overrides.amount.has(rowNumber) ||
-        overrides.skipped.has(rowNumber)
+        overrides.skipped.has(rowNumber) ||
+        overrides.includedMemoLines.has(rowNumber)
     );
 }
 
@@ -1066,6 +1152,14 @@ export default function ImportsPage() {
 
     const [matchedMapping, setMatchedMapping] =
         useState<ImportMapping | null>(null);
+
+    // Whether the user accepted (or explicitly chose) the spreadsheet's
+    // transaction table. Only matters when the engine flags its detection
+    // as needing confirmation (see TableDetectionInfo) - the import stays
+    // blocked until then, so an uncertain table is never imported
+    // silently.
+    const [tableConfirmed, setTableConfirmed] =
+        useState(false);
 
     // Per-row Transaction Type / Payee / Notes overrides, each keyed by
     // candidate.rowNumber. A manual entry here always wins over the
@@ -1538,6 +1632,7 @@ export default function ImportsPage() {
         setPreview(null);
         setMappingName("");
         setMatchedMapping(null);
+        setTableConfirmed(false);
         setPreviewOverrides(
             createEmptyPreviewOverrides()
         );
@@ -1554,7 +1649,22 @@ export default function ImportsPage() {
         setExcelPasswordError(null);
     };
 
-    const handlePreview = async () => {
+    // Re-reads the selected spreadsheet using the table the user picked
+    // (another sheet / header row). It replaces this file's own preview
+    // draft without the "replace draft?" prompt - the user is refining the
+    // preview they already have, not starting another one.
+    const handleSelectExcelTable = (
+        selection: ExcelTableSelection
+    ) => {
+        draftReplacementConfirmedRef.current = true;
+        void handlePreview(selection);
+    };
+
+    // excelSelection: a table the user picked in a spreadsheet (another
+    // sheet / header row); null = detect it.
+    const handlePreview = async (
+        excelSelection: ExcelTableSelection | null = null
+    ) => {
         if (!selectedAccountId) {
             setError(
                 "Please select an account."
@@ -1619,9 +1729,10 @@ export default function ImportsPage() {
                     await service.previewExcel(
                         selectedAccountId,
                         content,
-                        undefined,
+                        excelSelection?.sheetName,
                         importType,
-                        excelPassword || undefined
+                        excelPassword || undefined,
+                        excelSelection?.headerRowNumber
                     );
             } else {
                 const content =
@@ -1677,6 +1788,23 @@ export default function ImportsPage() {
                 setMatchedMapping(null);
             }
 
+            // An explicit table choice is its own confirmation. A saved
+            // mapping for exactly these headers also confirms a table
+            // whose headers the engine couldn't recognize by name (the
+            // user mapped them before) - but never settles a choice
+            // between competing tables, which may share headers.
+            const detection =
+                result.document.tableDetection;
+
+            setTableConfirmed(
+                excelSelection !== null ||
+                    (saved !== null &&
+                        detection?.method ===
+                            "structure" &&
+                        detection.alternatives
+                            .length === 0)
+            );
+
             setPreviewOverrides(
                 createEmptyPreviewOverrides()
             );
@@ -1706,7 +1834,23 @@ export default function ImportsPage() {
                 err
             );
 
+            // A table the user picked couldn't be read (e.g. a header
+            // row past the end of the sheet): keep the current preview
+            // and just say why.
+            if (
+                excelSelection !== null &&
+                !(err instanceof ExcelPasswordError)
+            ) {
+                setError(
+                    err instanceof Error
+                        ? err.message
+                        : "That table could not be read."
+                );
+                return;
+            }
+
             setPreview(null);
+            setTableConfirmed(false);
             setMappingName("");
             setMatchedMapping(null);
             setPreviewOverrides(
@@ -1937,6 +2081,41 @@ export default function ImportsPage() {
         );
     }, []);
 
+    // Statement memo lines (see importMemoLines.ts): explicit, single-row
+    // user actions only. Including one happens only after the row's own
+    // double-counting warning was confirmed (see ImportPreviewRow); only
+    // then is an Income/Expense learned for it pre-filled.
+    const learnedMemoDirections = preview?.learnedMemoDirections;
+
+    const handleMemoLineInclude = useCallback((
+        rowNumber: number
+    ) => {
+        setPreviewOverrides(previous =>
+            includeMemoLineWithLearnedDirection(
+                previous,
+                learnedMemoDirections,
+                rowNumber
+            )
+        );
+    }, [learnedMemoDirections]);
+
+    const handleMemoLineSkip = useCallback((
+        rowNumber: number
+    ) => {
+        setPreviewOverrides(previous =>
+            skipMemoLine(previous, rowNumber)
+        );
+    }, []);
+
+    const handleMemoLineDirectionChange = useCallback((
+        rowNumber: number,
+        direction: "income" | "expense" | ""
+    ) => {
+        setPreviewOverrides(previous =>
+            setMemoLineDirection(previous, rowNumber, direction)
+        );
+    }, []);
+
     // Custom Import Rules: loaded per account; after a create/edit/delete the
     // open preview is re-derived from its Self-Learning-only candidates
     // (reapplyCustomImportRules), so the change shows immediately.
@@ -2154,8 +2333,10 @@ export default function ImportsPage() {
     }, [draftSaver]);
 
     // Puts the saved draft back exactly as it was: same account, import
-    // type, mapping, scope, rows and every edit. Nothing is recomputed
-    // (no file re-read, normalization, rule or duplicate pass).
+    // type, mapping, scope, rows and every edit. Nothing is recomputed (no
+    // file re-read, normalization or duplicate pass) except the current
+    // statement-code classification (withRefreshedStatementCodes), custom
+    // rules and memo-line learning (withRefreshedMemoLineLearning).
     const handleResumeDraft = async () => {
         if (!storedDraft) {
             return;
@@ -2175,12 +2356,41 @@ export default function ImportsPage() {
                 );
             }
 
-            const restored = parseImportDraft(record);
+            // A draft saved by an older statement-code classifier gets the
+            // current classification first (see withRefreshedStatementCodes
+            // - e.g. an uncoded line saved as a plain type error), so the
+            // memo-line learning below sees every memo line.
+            const parsed = withRefreshedStatementCodes(
+                parseImportDraft(record)
+            );
+
+            // The saved preview was built when the draft was first opened
+            // - maybe before memo-line learning existed, or before a rule
+            // was learned. Its memo lines' learning is looked up again
+            // (read-only) with the current rules; the user's own edits
+            // (state.overrides) are untouched and still win. A lookup
+            // failure only skips this refresh.
+            const memoLearning = await service
+                .resolveMemoLineLearning(
+                    parsed.state.accountId,
+                    parsed.preview.candidates
+                )
+                .catch(err => {
+                    console.error("MEMO LINE LEARNING LOAD ERROR:", err);
+                    return null;
+                });
+
+            const restored = withRefreshedMemoLineLearning(
+                parsed,
+                memoLearning
+            );
             const { state } = restored;
 
             // Anything still pending belongs to whatever preview was open
             // before - save it first; then record that the database holds
-            // this draft exactly, so resuming doesn't rewrite it.
+            // this draft exactly, so resuming doesn't rewrite it. (The
+            // memo-line refresh above is recomputed on every resume, so
+            // resuming never writes it either.)
             await draftSaver.flush();
             draftSaver.markWritten(
                 restored.id,
@@ -2225,6 +2435,9 @@ export default function ImportsPage() {
             }
             setMappingName(state.mappingName);
             setMatchedMapping(state.matchedMapping);
+            // Not part of the saved draft state: a restored preview whose
+            // table needed confirmation is confirmed again before import.
+            setTableConfirmed(false);
             setPreviewOverrides(state.overrides);
             setSelfLearningDisabledRows(
                 state.selfLearningDisabledRows
@@ -2322,6 +2535,13 @@ export default function ImportsPage() {
             return;
         }
 
+        if (tableNeedsConfirmation) {
+            setError(
+                "Confirm which table in the spreadsheet holds the transactions before importing."
+            );
+            return;
+        }
+
         try {
             setImporting(true);
             setError(null);
@@ -2383,12 +2603,17 @@ export default function ImportsPage() {
                             candidate,
                         ])
                     ),
-                    // Skipped rows are left out; for a PDF the service
-                    // re-checks the running balance itself and refuses
-                    // any unresolved mismatch (see importCandidates).
+                    // Skipped rows - including every memo line not
+                    // explicitly included - are left out; for a PDF the
+                    // service re-checks the running balance itself and
+                    // refuses any unresolved mismatch (see
+                    // importCandidates). The service also drops any memo
+                    // line not in includedMemoRowNumbers on its own.
                     {
-                        skippedRowNumbers: previewOverrides.skipped,
+                        skippedRowNumbers: previewSkippedRowNumbers,
                         requireBalanceReconciliation: previewIsPdf,
+                        includedMemoRowNumbers:
+                            previewOverrides.includedMemoLines,
                     }
                 ),
             });
@@ -2727,31 +2952,62 @@ export default function ImportsPage() {
     const previousBalanceReviewRef =
         useRef<BalanceReview | null>(null);
 
+    // Statement memo lines (see importMemoLines.ts): skipped by default,
+    // so every row left out of the import is the user's own skips plus
+    // each memo line not explicitly included. Everything below - errors,
+    // Ready count, the import itself - works from this one set.
+    const memoRowNumbers = useMemo(
+        () => memoLineRowNumbers(baseCandidates),
+        [baseCandidates]
+    );
+
+    const previewSkippedRowNumbers = useMemo(
+        () =>
+            effectiveSkippedRowNumbers(
+                previewOverrides.skipped,
+                memoRowNumbers,
+                previewOverrides.includedMemoLines
+            ),
+        [
+            previewOverrides.skipped,
+            memoRowNumbers,
+            previewOverrides.includedMemoLines,
+        ]
+    );
+
     const balanceReview: BalanceReview = useMemo(
         () =>
             reviewBalanceCorrections(
                 detectedBalanceMismatches,
                 previewCandidates,
-                previewOverrides.skipped,
+                previewSkippedRowNumbers,
                 previousBalanceReviewRef.current
             ),
         [
             detectedBalanceMismatches,
             previewCandidates,
-            previewOverrides.skipped,
+            previewSkippedRowNumbers,
         ]
     );
 
     const previewErrors = useMemo(
         () =>
             combinePreviewErrors(
-                validationErrors,
-                previewOverrides.skipped,
+                // An included memo line with a chosen Income/Expense no
+                // longer has a missing type.
+                withoutResolvedMemoLineErrors(
+                    validationErrors,
+                    previewCandidates,
+                    memoRowNumbers
+                ),
+                previewSkippedRowNumbers,
                 balanceReview.errors
             ),
         [
             validationErrors,
-            previewOverrides.skipped,
+            previewCandidates,
+            memoRowNumbers,
+            previewSkippedRowNumbers,
             balanceReview.errors,
         ]
     );
@@ -2902,6 +3158,34 @@ export default function ImportsPage() {
         categoryScope,
     ]);
 
+    // Every loaded category's Category-picker group (Income / Expense /
+    // Transfer) for the destination account - its EFFECTIVE type via the
+    // existing account / business-entity mappings. Used only to place a
+    // row's current category that isn't among its normal choices; see
+    // withRowCategory. Stable unless the account or categories change.
+    const categoryGroups = useMemo(() => {
+        const account = accounts.find(
+            item => item.id === selectedAccountId
+        );
+
+        return resolveImportCategoryGroups({
+            categories,
+            mappings: categoryContextMappings,
+            account: account
+                ? {
+                      id: account.id,
+                      businessEntityId:
+                          account.businessEntityId ?? null,
+                  }
+                : null,
+        });
+    }, [
+        accounts,
+        selectedAccountId,
+        categories,
+        categoryContextMappings,
+    ]);
+
     // Rows whose category (e.g. a learned one) is outside the selected
     // Category Scope (none when no scope is chosen). Review-only: shown as
     // "(unavailable)" and listable via "Show N Affected Rows"; never
@@ -2971,7 +3255,7 @@ export default function ImportsPage() {
         preview?.duplicates.size ?? 0;
 
     const previewSkippedRows =
-        previewOverrides.skipped.size;
+        previewSkippedRowNumbers.size;
 
     // Not skipped, no error, not a duplicate.
     const previewReadyRows = preview
@@ -2979,7 +3263,7 @@ export default function ImportsPage() {
               previewCandidates,
               errorRowNumbers,
               preview.duplicates,
-              previewOverrides.skipped
+              previewSkippedRowNumbers
           )
         : 0;
 
@@ -2992,13 +3276,23 @@ export default function ImportsPage() {
     const previewHasReadyRows =
         previewReadyRows > 0;
 
+    const previewTableDetection =
+        preview?.document.tableDetection ?? null;
+
+    const tableNeedsConfirmation =
+        previewTableDetection?.requiresConfirmation ===
+            true && !tableConfirmed;
+
     const previewValid =
         preview !== null &&
         !previewHasErrors &&
-        previewHasReadyRows;
+        previewHasReadyRows &&
+        !tableNeedsConfirmation;
 
     const previewStatusLabel =
-        previewHasErrors
+        tableNeedsConfirmation
+            ? "Confirm transaction table"
+            : previewHasErrors
             ? "Requires correction"
             : !previewHasReadyRows
                 ? "No new transactions"
@@ -3312,7 +3606,7 @@ export default function ImportsPage() {
                             <button
                                 type="button"
                                 onClick={
-                                    handlePreview
+                                    () => void handlePreview()
                                 }
                                 disabled={
                                     previewing ||
@@ -3411,6 +3705,14 @@ export default function ImportsPage() {
                                 <div className="mt-2 text-2xl font-bold text-emerald-700">
                                     {previewReadyRows}
                                 </div>
+                                {previewSkippedRows > 0 && (
+                                    <div
+                                        data-testid="preview-skipped-rows"
+                                        className="mt-1 text-xs text-slate-500"
+                                    >
+                                        {previewSkippedRows} skipped - not imported
+                                    </div>
+                                )}
                             </div>
 
                             <div className="rounded-2xl bg-amber-50 p-4">
@@ -3443,6 +3745,38 @@ export default function ImportsPage() {
                             </div>
 
                         </div>
+
+                        {previewTableDetection && (
+                            <ImportTableDetectionPanel
+                                key={`${previewTableDetection.sheetName}:${previewTableDetection.headerRowNumber}`}
+                                detection={
+                                    previewTableDetection
+                                }
+                                sheetNames={
+                                    "sheetNames" in preview
+                                        ? preview.sheetNames
+                                        : [
+                                              previewTableDetection.sheetName,
+                                          ]
+                                }
+                                confirmed={tableConfirmed}
+                                canReselect={
+                                    selectedFile !== null &&
+                                    isExcelFileName(
+                                        selectedFile.name
+                                    )
+                                }
+                                busy={
+                                    previewing || importing
+                                }
+                                onConfirm={() =>
+                                    setTableConfirmed(true)
+                                }
+                                onSelect={
+                                    handleSelectExcelTable
+                                }
+                            />
+                        )}
 
                         <div className="mt-6 rounded-2xl border border-slate-100">
 
@@ -3702,7 +4036,7 @@ export default function ImportsPage() {
                             <div className="mt-3 flex flex-wrap items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
                                 <AlertTriangle size={16} className="mt-0.5 shrink-0" />
                                 <span className="flex-1">
-                                    {`${categoryScopeAffectedRows.length} row(s) have a category that isn't in ${financeScopeLabel(categoryScope)} (shown as "unavailable"). They will import with that category unless you change it - you can pick a ${financeScopeLabel(categoryScope)} category or Uncategorized.`}
+                                    {`${categoryScopeAffectedRows.length} row(s) have a category that isn't in ${financeScopeLabel(categoryScope)} (shown as "unavailable"). They will import with that category unless you change it - you can pick a ${financeScopeLabel(categoryScope)} category or No category.`}
                                 </span>
 
                                 {affectedRowsToggle && (
@@ -3885,6 +4219,7 @@ export default function ImportsPage() {
                                                         }
                                                         categories={categories}
                                                         categoriesLoading={categoriesLoading}
+                                                        categoryGroups={categoryGroups}
                                                         paymentTypeOptions={paymentTypeOptions}
                                                         paymentTypes={paymentTypes}
                                                         onToggleSelfLearning={handleToggleSelfLearning}
@@ -3899,6 +4234,14 @@ export default function ImportsPage() {
                                                         onBalanceDirectionChange={handleBalanceDirectionChange}
                                                         onBalanceAmountCommit={handleBalanceAmountCommit}
                                                         onBalanceSkipToggle={handleBalanceSkipToggle}
+                                                        memoLine={memoLineState(
+                                                            candidate.rowNumber,
+                                                            memoRowNumbers,
+                                                            previewSkippedRowNumbers
+                                                        )}
+                                                        onMemoLineInclude={handleMemoLineInclude}
+                                                        onMemoLineSkip={handleMemoLineSkip}
+                                                        onMemoLineDirectionChange={handleMemoLineDirectionChange}
                                                         customRuleKeyword={
                                                             customRuleApplications?.get(
                                                                 candidate.rowNumber

@@ -1,5 +1,6 @@
 import { CurrencyRepository } from "@/modules/currencies/repositories/CurrencyRepository";
 import { FinancialGoalRepository } from "@/modules/financial-goals/repositories";
+import { BusinessEntityRepository } from "@/modules/business-entities/repositories";
 
 import {
     FinancialPlanComponentRepository,
@@ -10,6 +11,7 @@ import type {
     CreateFinancialPlanRequest,
     FinancialPlan,
     FinancialPlanStatus,
+    PlanFinanceType,
     UpdateFinancialPlanRequest,
 } from "../types";
 
@@ -22,6 +24,8 @@ import {
     validateFinancialPlanCurrency,
     validateFinancialPlanFields,
     validateFinancialPlanGoal,
+    validatePlanOwnership,
+    type PlanOwnershipExisting,
 } from "./financialPlanValidation";
 import { findComponentsIncompatibleWithPlanType } from "./financialPlanComponentValidation";
 
@@ -37,8 +41,16 @@ interface NormalizedPlan {
     currencyId: string;
     targetAmount: number | null;
     goalId: string | null;
+    financeType: PlanFinanceType | null;
+    businessEntityId: string | null;
     notes: string | null;
     status: FinancialPlan["status"];
+}
+
+/** The ownership a caller asked for, before validation. */
+export interface PlanOwnershipRequest {
+    financeType?: PlanFinanceType | "" | null;
+    businessEntityId?: string | null;
 }
 
 export class FinancialPlanService {
@@ -53,6 +65,9 @@ export class FinancialPlanService {
 
     private readonly componentRepository =
         new FinancialPlanComponentRepository();
+
+    private readonly businessEntityRepository =
+        new BusinessEntityRepository();
 
     async getAll(): Promise<FinancialPlan[]> {
         return await this.repository.getAll();
@@ -72,6 +87,8 @@ export class FinancialPlanService {
         await this.assertFinancialPlanIntegrity(
             normalized
         );
+
+        await this.assertPlanOwnership(normalized, null);
 
         const now = new Date().toISOString();
 
@@ -104,6 +121,8 @@ export class FinancialPlanService {
         await this.assertFinancialPlanIntegrity(
             normalized
         );
+
+        await this.assertPlanOwnership(normalized, existing);
 
         await this.assertPlanTypeChangeIsSafe(
             existing.planType,
@@ -179,9 +198,45 @@ export class FinancialPlanService {
             currencyId: existing.currencyId,
             targetAmount: existing.targetAmount,
             goalId: existing.goalId,
+            // Ownership is carried through unchanged: archiving or
+            // restoring never reclassifies a plan.
+            financeType: existing.financeType ?? null,
+            businessEntityId: existing.businessEntityId ?? null,
             notes: existing.notes,
             status,
         });
+    }
+
+    /**
+     * Assigns a plan's ownership - the Unclassified / Needs Review
+     * "Assign ownership" action, also usable to correct it later. Writes
+     * finance_type + business_entity_id ONLY: targets, dates, currency,
+     * components, the goal link and actual spending are never touched.
+     */
+    async setOwnership(
+        id: string,
+        request: PlanOwnershipRequest
+    ): Promise<void> {
+        const existing =
+            await this.repository.getById(id);
+
+        if (!existing) {
+            throw new Error(
+                "This financial plan no longer exists."
+            );
+        }
+
+        const ownership = this.normalizeOwnership(request);
+
+        if (ownership.financeType === null) {
+            throw new Error(
+                "Choose Personal or Business for this plan."
+            );
+        }
+
+        await this.assertPlanOwnership(ownership, existing);
+
+        await this.repository.setOwnership(id, ownership);
     }
 
     // Soft-deleting a plan cascades to its components (Phase 2). Setting
@@ -262,9 +317,63 @@ export class FinancialPlanService {
                 request.targetAmount ?? null,
             goalId:
                 request.goalId?.trim() || null,
+            ...this.normalizeOwnership(request),
             notes: request.notes?.trim() || null,
             status: request.status,
         };
+    }
+
+    // "" / undefined -> null. An unknown finance type string is kept as
+    // given so validatePlanOwnership rejects it instead of it silently
+    // becoming Unclassified.
+    private normalizeOwnership(
+        request: PlanOwnershipRequest
+    ): {
+        financeType: PlanFinanceType | null;
+        businessEntityId: string | null;
+    } {
+        return {
+            financeType:
+                (request.financeType || null) as PlanFinanceType | null,
+            businessEntityId:
+                request.businessEntityId?.trim() || null,
+        };
+    }
+
+    // Finance Type + Business Entity rules (see validatePlanOwnership).
+    // `existing` is the stored plan for an update, null for a new plan.
+    private async assertPlanOwnership(
+        ownership: {
+            financeType: PlanFinanceType | null;
+            businessEntityId: string | null;
+        },
+        existing: PlanOwnershipExisting | null
+    ): Promise<void> {
+        const entity =
+            ownership.businessEntityId !== null
+                ? await this.businessEntityRepository.getById(
+                      ownership.businessEntityId
+                  )
+                : null;
+
+        const check = validatePlanOwnership(
+            ownership,
+            entity,
+            existing
+                ? {
+                      financeType:
+                          existing.financeType ?? null,
+                      businessEntityId:
+                          existing.businessEntityId ?? null,
+                  }
+                : null
+        );
+
+        if (!check.ok) {
+            throw new Error(
+                check.reason ?? "Invalid plan ownership."
+            );
+        }
     }
 
     // Field validation, then reference checks (currency exists, linked

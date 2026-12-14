@@ -1,12 +1,15 @@
+import { useState } from "react";
 import { useDateFormatter } from "@/core/formatting";
 import {
     Archive,
     ArchiveRestore,
     Eye,
+    GripVertical,
     Layers,
     Pencil,
     ShieldAlert,
     Trash2,
+    UserCheck,
 } from "lucide-react";
 
 import type { Currency } from "@/modules/currencies/types";
@@ -22,6 +25,18 @@ import {
     getPlanHeadlineActual,
     getPlanStatusClasses,
 } from "../services";
+import { usePlanRowReorder } from "./planRowReorder";
+
+/** Manual drag-and-drop ordering of the rows of ONE order section. */
+export interface PlanTableReorder {
+    /** False shows the handles disabled, with `disabledReason` as their tooltip. */
+    enabled: boolean;
+    disabledReason?: string;
+    /** Section name for screen readers, e.g. "Personal Financial Plans". */
+    sectionLabel: string;
+    /** The section's complete new order (every row of this table). */
+    onReorder: (orderedIds: string[]) => void;
+}
 
 export interface FinancialPlanTableProps {
     plans: FinancialPlan[];
@@ -39,6 +54,13 @@ export interface FinancialPlanTableProps {
     onDelete: (plan: FinancialPlan) => void;
     onManageComponents: (plan: FinancialPlan) => void;
     onArchiveToggle: (plan: FinancialPlan) => void;
+    /**
+     * Shown for Unclassified / Needs Review plans only: opens the explicit
+     * Assign Ownership dialog. Omit to hide the action.
+     */
+    onAssignOwnership?: (plan: FinancialPlan) => void;
+    /** Adds a drag handle column. Omit for sections that are not ordered (Unclassified). */
+    reorder?: PlanTableReorder;
 }
 
 function formatAmount(
@@ -67,13 +89,46 @@ export function FinancialPlanTable({
     onDelete,
     onManageComponents,
     onArchiveToggle,
+    onAssignOwnership,
+    reorder,
 }: FinancialPlanTableProps) {
     const formatDate = useDateFormatter();
+    const [announcement, setAnnouncement] = useState("");
+    const planIds = plans.map(plan => plan.id);
+    const reorderEnabled = Boolean(reorder?.enabled) && plans.length > 1;
+    const rowReorder = usePlanRowReorder({
+        ids: planIds,
+        enabled: reorderEnabled,
+        onReorder: (orderedIds, movedId, toIndex) => {
+            const moved = plans.find(plan => plan.id === movedId);
+            setAnnouncement(
+                `${moved?.name ?? "Plan"} moved to position ${toIndex + 1} of ${orderedIds.length}.`
+            );
+            reorder?.onReorder(orderedIds);
+        },
+    });
+    const handleTitle = !reorder
+        ? ""
+        : !reorder.enabled
+          ? reorder.disabledReason ?? "Reordering is unavailable right now."
+          : plans.length < 2
+            ? "Only one plan in this section - nothing to reorder."
+            : "Drag to reorder, or focus and use the arrow keys";
     return (
         <div className="overflow-x-auto">
+            {reorder && (
+                <div aria-live="polite" className="sr-only" data-testid="plan-reorder-announcement">
+                    {announcement}
+                </div>
+            )}
             <table className="w-full text-left">
                 <thead>
                     <tr className="border-b border-slate-100 bg-slate-50/70">
+                        {reorder && (
+                            <th className="w-8 py-3 pl-3 pr-0">
+                                <span className="sr-only">Order</span>
+                            </th>
+                        )}
                         <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
                             Plan
                         </th>
@@ -98,8 +153,8 @@ export function FinancialPlanTable({
                     </tr>
                 </thead>
 
-                <tbody>
-                    {plans.map(plan => {
+                <tbody ref={rowReorder.tbodyRef}>
+                    {plans.map((plan, index) => {
                         const currency =
                             currencies.get(
                                 plan.currencyId
@@ -120,11 +175,55 @@ export function FinancialPlanTable({
                                 plan.id
                             ) ?? false;
 
+                        const dragging = rowReorder.dragId === plan.id;
+                        const showLineBefore =
+                            rowReorder.dragId !== null && rowReorder.insertion === index;
+                        const showLineAfter =
+                            rowReorder.dragId !== null &&
+                            index === plans.length - 1 &&
+                            rowReorder.insertion === plans.length;
+
                         return (
                             <tr
                                 key={plan.id}
-                                className="border-b border-slate-100 last:border-b-0"
+                                data-plan-row={plan.id}
+                                data-dragging={dragging ? "true" : undefined}
+                                className={`border-b border-slate-100 last:border-b-0 ${
+                                    dragging ? "bg-blue-50/70 opacity-70" : ""
+                                } ${
+                                    showLineBefore
+                                        ? "shadow-[inset_0_2px_0_0_#3b82f6]"
+                                        : showLineAfter
+                                          ? "shadow-[inset_0_-2px_0_0_#3b82f6]"
+                                          : ""
+                                }`}
                             >
+                                {reorder && (
+                                    <td className="w-8 py-4 pl-3 pr-0 align-middle">
+                                        <button
+                                            type="button"
+                                            data-reorder-handle={plan.id}
+                                            aria-disabled={!reorderEnabled}
+                                            aria-label={`Reorder ${plan.name} in ${reorder.sectionLabel}, position ${index + 1} of ${plans.length}. Use the up and down arrow keys to move.`}
+                                            title={handleTitle}
+                                            onPointerDown={event => rowReorder.handlePointerDown(event, plan.id)}
+                                            onPointerMove={rowReorder.handlePointerMove}
+                                            onPointerUp={rowReorder.handlePointerUp}
+                                            onPointerCancel={rowReorder.handlePointerCancel}
+                                            onKeyDown={event => rowReorder.handleKeyDown(event, plan.id)}
+                                            onClick={event => event.stopPropagation()}
+                                            className={`inline-flex h-7 w-6 touch-none items-center justify-center rounded-md text-slate-400 outline-none focus-visible:ring-2 focus-visible:ring-blue-300 ${
+                                                reorderEnabled
+                                                    ? dragging
+                                                        ? "cursor-grabbing text-blue-600"
+                                                        : "cursor-grab hover:bg-slate-100 hover:text-slate-600"
+                                                    : "cursor-not-allowed opacity-40"
+                                            }`}
+                                        >
+                                            <GripVertical size={16} aria-hidden="true" />
+                                        </button>
+                                    </td>
+                                )}
                                 <td className="px-5 py-4">
                                     <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900">
                                         {plan.name}
@@ -228,6 +327,21 @@ export function FinancialPlanTable({
 
                                 <td className="px-5 py-4">
                                     <div className="flex justify-end gap-1">
+                                        {onAssignOwnership && (
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    onAssignOwnership(plan)
+                                                }
+                                                title="Assign Personal or Business ownership"
+                                                aria-label={`Assign ownership for ${plan.name}`}
+                                                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900"
+                                            >
+                                                <UserCheck size={14} />
+                                                Assign
+                                            </button>
+                                        )}
+
                                         <button
                                             type="button"
                                             onClick={() =>

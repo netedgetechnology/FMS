@@ -1,6 +1,21 @@
 import { useDateFormatter } from "@/core/formatting";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eye, List, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import {
+    Activity,
+    Banknote,
+    CalendarClock,
+    CalendarRange,
+    Eye,
+    Landmark,
+    List,
+    Pencil,
+    Percent,
+    RefreshCw,
+    TriangleAlert,
+    Trash2,
+    Wallet,
+    type LucideIcon,
+} from "lucide-react";
 
 import { PageHeader } from "@/components/common";
 
@@ -38,6 +53,11 @@ import {
     splitLoansBySection,
     type OverdraftRowModel,
 } from "./loansPageSections";
+import {
+    formatKpiDueDate,
+    hasOverdueEmis,
+    overdueCaption,
+} from "./loansKpiSummary";
 
 export default function LoansPage() {
     const formatDate = useDateFormatter();
@@ -198,67 +218,97 @@ export default function LoansPage() {
                     }
                 />
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                    <SummaryCard
-                        label="Total Loans"
-                        value={summary.totalLoans.toString()}
-                    />
+                <section aria-label="Loan summary" className="space-y-3">
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+                        <KpiCard
+                            variant="primary"
+                            icon={Landmark}
+                            label="Total Loans"
+                            value={summary.totalLoans.toString()}
+                        />
 
-                    <SummaryCard
-                        label="Active Loans"
-                        value={summary.activeLoans.toString()}
-                    />
+                        <KpiCard
+                            variant="primary"
+                            icon={Activity}
+                            label="Active Loans"
+                            value={summary.activeLoans.toString()}
+                        />
 
-                    <SummaryCard
-                        label="Total Principal"
-                        value={formatAmount(summary.principal)}
-                    />
+                        <KpiCard
+                            variant="primary"
+                            icon={Banknote}
+                            label="Total Principal"
+                            value={formatAmount(summary.principal)}
+                        />
 
-                    <SummaryCard
-                        label="Outstanding Principal"
-                        value={formatAmount(summary.outstanding)}
-                    />
-                </div>
+                        <KpiCard
+                            variant="emphasis"
+                            icon={Wallet}
+                            label="Outstanding Principal"
+                            value={formatAmount(summary.outstanding)}
+                        />
+                    </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                    <SummaryCard
-                        label="Outstanding Interest"
-                        value={formatAmount(
-                            dashboardSummary?.totalOutstandingInterest ?? 0
-                        )}
-                    />
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+                        <KpiCard
+                            variant="secondary"
+                            icon={Percent}
+                            label="Outstanding Interest"
+                            value={formatAmount(
+                                dashboardSummary?.totalOutstandingInterest ?? 0
+                            )}
+                        />
 
-                    <SummaryCard
-                        label="Remaining EMI"
-                        value={formatAmount(
-                            dashboardSummary?.totalRemainingEmi ?? 0
-                        )}
-                    />
+                        <KpiCard
+                            variant="secondary"
+                            icon={CalendarRange}
+                            label="Remaining EMI"
+                            value={formatAmount(
+                                dashboardSummary?.totalRemainingEmi ?? 0
+                            )}
+                        />
 
-                    <SummaryCard
-                        label="Overdue EMI"
-                        value={
-                            dashboardSummary
-                                ? `${dashboardSummary.overdueCount} • ${formatAmount(
-                                      dashboardSummary.overdueAmount
-                                  )}`
-                                : "0 • 0.00"
-                        }
-                    />
+                        <KpiCard
+                            variant="secondary"
+                            icon={TriangleAlert}
+                            label="Overdue EMI"
+                            warning={hasOverdueEmis(dashboardSummary)}
+                            value={formatAmount(
+                                dashboardSummary?.overdueAmount ?? 0
+                            )}
+                            caption={overdueCaption(
+                                dashboardSummary?.overdueCount ?? 0
+                            )}
+                        />
 
-                    <SummaryCard
-                        label="Next EMI"
-                        value={
-                            dashboardSummary?.nextEmi
-                                ? `${formatAmount(
-                                      dashboardSummary.nextEmi.totalAmount
-                                  )} • ${formatDate(
-                                      dashboardSummary.nextEmi.dueDate
-                                  )}`
-                                : "—"
-                        }
-                    />
-                </div>
+                        <KpiCard
+                            variant="secondary"
+                            icon={CalendarClock}
+                            label="Next EMI"
+                            value={
+                                dashboardSummary?.nextEmi
+                                    ? formatAmount(
+                                          dashboardSummary.nextEmi.totalAmount
+                                      )
+                                    : "—"
+                            }
+                            caption={
+                                dashboardSummary?.nextEmi
+                                    ? `Due ${formatKpiDueDate(
+                                          dashboardSummary.nextEmi.dueDate
+                                      )}`
+                                    : "No upcoming EMI"
+                            }
+                            captionTitle={
+                                dashboardSummary?.nextEmi
+                                    ? formatDate(
+                                          dashboardSummary.nextEmi.dueDate
+                                      )
+                                    : undefined
+                            }
+                        />
+                    </div>
+                </section>
 
                 <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
                     <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
@@ -499,21 +549,108 @@ export default function LoansPage() {
     );
 }
 
-function SummaryCard({
+type KpiCardVariant = "primary" | "emphasis" | "secondary";
+
+/**
+ * One Loans page KPI card. Display only: label, value and caption are
+ * passed in already formatted. Primary/emphasis cards form the top row;
+ * secondary cards are lighter and shorter. The value sits on one line and
+ * steps down a size as the card narrows (container query), so long Indian
+ * currency values never clip or wrap.
+ */
+function KpiCard({
+    variant,
+    icon: Icon,
     label,
     value,
+    caption,
+    captionTitle,
+    warning = false,
 }: {
+    variant: KpiCardVariant;
+    icon: LucideIcon;
     label: string;
     value: string;
+    caption?: string;
+    captionTitle?: string;
+    warning?: boolean;
 }) {
+    const secondary = variant === "secondary";
+    const emphasis = variant === "emphasis";
+
+    const container = warning
+        ? "border-amber-200 bg-amber-50/40"
+        : emphasis
+          ? "border-slate-300 bg-white ring-1 ring-slate-900/5"
+          : secondary
+            ? "border-slate-200/80 bg-white/70"
+            : "border-slate-200 bg-white";
+
+    const iconChip = warning
+        ? "bg-amber-100/70 text-amber-600"
+        : emphasis
+          ? "bg-slate-900 text-white"
+          : "bg-slate-100 text-slate-500";
+
+    const valueColour = warning
+        ? "text-amber-700"
+        : secondary
+          ? "text-slate-800"
+          : "text-slate-900";
+
+    const valueSize = secondary
+        ? "text-base @[14rem]:text-lg"
+        : "text-lg @[14rem]:text-xl @[17rem]:text-2xl";
+
     return (
-        <div className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
-            <div className="text-xs font-medium text-slate-500">
-                {label}
+        <div
+            className={`@container flex min-w-0 flex-col rounded-2xl border ${container} ${
+                secondary
+                    ? "min-h-[104px] px-4 py-3"
+                    : "min-h-[120px] px-5 py-4 shadow-sm"
+            }`}
+        >
+            <div className="flex items-center justify-between gap-3">
+                <span
+                    className={`truncate font-medium uppercase tracking-wide ${
+                        secondary ? "text-[11px]" : "text-xs"
+                    } ${emphasis ? "text-slate-700" : "text-slate-500"}`}
+                    title={label}
+                >
+                    {label}
+                </span>
+
+                <span
+                    aria-hidden="true"
+                    className={`flex shrink-0 items-center justify-center rounded-lg ${iconChip} ${
+                        secondary ? "h-7 w-7" : "h-8 w-8"
+                    }`}
+                >
+                    <Icon
+                        className={secondary ? "h-3.5 w-3.5" : "h-4 w-4"}
+                        strokeWidth={2}
+                    />
+                </span>
             </div>
 
-            <div className="mt-2 text-xl font-semibold tracking-tight text-slate-900">
-                {value}
+            <div className={secondary ? "pt-2" : "pt-3"}>
+                <div
+                    className={`amount whitespace-nowrap font-semibold leading-tight tracking-tight ${valueSize} ${valueColour}`}
+                    title={value}
+                >
+                    {value}
+                </div>
+
+                {caption !== undefined && (
+                    <div
+                        className={`mt-1 truncate text-xs ${
+                            warning ? "text-amber-700/80" : "text-slate-500"
+                        }`}
+                        title={captionTitle ?? caption}
+                    >
+                        {caption}
+                    </div>
+                )}
             </div>
         </div>
     );

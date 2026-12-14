@@ -151,6 +151,12 @@ export interface CreateTransactionRequest {
 
     originalNarration?: string | null;
 
+    // Budgets Phase A4 (D7): on an income refund, the original expense it
+    // refunds (transactions.refund_of_transaction_id, migration 056).
+    // On update: undefined keeps the stored link, null clears it. Never
+    // set by imports.
+    refundOfTransactionId?: string | null;
+
 }
 
 export interface UpdateTransactionRequest

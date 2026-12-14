@@ -1,0 +1,11 @@
+TEST CARD STATEMENT
+Transactions highlighted in grey color, if any, do not form part of Purchases & Other Debits.
+for Statement Period: 16 Mar 26 to 15 Apr 26
+C=Credit ; D=Debit; EN=Encash; FP=Flexipay; BT=Balance Transfer; M=Monthly Installments; TAD=Total Amount Due; T=Temporary Credit.
+Transaction Details Date Amount
+01 Apr 26 PAYMENT RECEIVED 000000000TESTPAY000002 20,000.00 C
+05 Apr 26 FUEL SURCHARGE WAIVER EXCL TAX 10.00 C
+13 Apr 26 ONLINE STORE PURCHASE CITY IN 2,450.00 D
+15 Apr 26 FP EMI 09/09(EXCL TAX 23.75) 5,250.40 M
+15 Apr 26 INTEREST ON EMI 65.20 D
+15 Apr 26 IGST DB @ 18.00% 11.74 D

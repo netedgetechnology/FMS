@@ -1113,8 +1113,15 @@ describe("calculateAllBudgetsSpending - All Budgets scope", () => {
         expect(result.monthEnd).toBe("");
     });
 
-    it("measures each budget only over its own date range; open-ended / blank endDate has no upper bound", () => {
+    // Phase A1 (D1): a MONTHLY budget is measured over whole calendar
+    // months - as the Month view measures it - so the 2026-09-14 travel
+    // expense is in "open"'s first month. An open-ended one runs through
+    // the month containing today (Nov 2026), and its budget is its
+    // monthly amount for each of those 3 months. The 2027-03-01 expense
+    // is future-dated and left out (Phase A3 cutoff).
+    it("measures a MONTHLY budget over whole calendar months; open-ended / blank endDate runs through today", () => {
         const result = calculateAllBudgetsSpending({
+            asOf: new Date(2026, 10, 14),
             budgets: [
                 makeBudget({
                     id: "sept",
@@ -1141,14 +1148,20 @@ describe("calculateAllBudgetsSpending - All Budgets scope", () => {
             result.lines.map(line => [line.budgetId, line.actualAmount])
         ).toEqual([
             ["sept", 100],
-            ["open", 800],
+            ["open", 400],
         ]);
-        // 2026-09-14 travel precedes "open" but is inside "sept"'s range,
-        // and 2026-10-01 food is after "sept" but inside "open"'s range -
-        // both are in scope, and both count as unbudgeted.
-        expect(result.totalExpense).toBe(1500);
-        expect(result.budgetedActual).toBe(900);
-        expect(result.unbudgetedSpending).toBe(600);
+        expect(
+            result.lines.map(line => [line.budgetId, line.periodCount, line.budgetAmount])
+        ).toEqual([
+            ["sept", 1, 10000],
+            ["open", 3, 30000],
+        ]);
+        // 2026-10-01 food is after "sept" but inside "open"'s window - in
+        // scope, and unbudgeted.
+        expect(result.totalExpense).toBe(700);
+        expect(result.budgetedActual).toBe(500);
+        expect(result.unbudgetedSpending).toBe(200);
+        expect(result.totalBudgetAmount).toBe(40000);
     });
 
     it("never double-counts spend covered by two budgets for the same category", () => {
@@ -1167,10 +1180,12 @@ describe("calculateAllBudgetsSpending - All Budgets scope", () => {
             1000, 1000,
         ]);
         expect(result.budgetedActual).toBe(1000);
-        expect(result.totalBudgetAmount).toBe(10000);
+        // Phase A1 (D1): "b" is a MONTHLY budget covering September and
+        // October - two monthly allocations of 5,000.
+        expect(result.totalBudgetAmount).toBe(15000);
     });
 
-    it("equals the month engine when every budget covers that single month", () => {
+    it("equals the month engine when every budget covers that single month (lines and budget totals; the ledger runs on - Phase A3)", () => {
         const budgets = [
             makeBudget({ id: "food", startDate: "2026-09-01", endDate: "2026-09-30" }),
             makeBudget({ id: "overall", categoryId: null, startDate: "2026-09-01", endDate: "2026-09-30" }),
@@ -1194,11 +1209,19 @@ describe("calculateAllBudgetsSpending - All Budgets scope", () => {
             currencyId: INR,
         });
 
-        expect({ ...all, monthStart: "", monthEnd: "" }).toEqual({
+        // Phase A3 (approved decision 7): the All Budgets ledger runs from
+        // the earliest budget's start onwards, so October's 999 - after
+        // both budgets end - is in its ledger as unbudgeted spending. All
+        // else is exactly the month engine's.
+        expect({ ...all, monthStart: "", monthEnd: "", totalExpense: 0, unbudgetedSpending: 0 }).toEqual({
             ...month,
             monthStart: "",
             monthEnd: "",
+            totalExpense: 0,
+            unbudgetedSpending: 0,
         });
+        expect(all.totalExpense).toBe(month.totalExpense + 999);
+        expect(all.unbudgetedSpending).toBe(month.unbudgetedSpending + 999);
     });
 
     it("calculateBudgetSpendingForView dispatches on the view mode", () => {

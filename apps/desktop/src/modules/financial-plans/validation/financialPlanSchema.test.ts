@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { financialPlanSchema } from "./financialPlanSchema";
+import {
+    buildFinancialPlanSchema,
+    financialPlanSchema,
+} from "./financialPlanSchema";
 
 // Mirrors FinancialPlanForm.tsx's own defaults (ACCUMULATION doesn't
 // require a target amount, so the "complete" and "optional fields
@@ -16,6 +19,8 @@ const baseInput = {
     currencyId: "currency-inr",
     targetAmount: null,
     goalId: "",
+    financeType: "PERSONAL" as const,
+    businessEntityId: "",
     notes: "",
     status: "ACTIVE",
 };
@@ -318,5 +323,66 @@ describe("financialPlanSchema — optional field rules", () => {
         });
 
         expect(result.success).toBe(true);
+    });
+});
+
+describe("financialPlanSchema — Finance Type / Business Entity", () => {
+    it("requires a Finance Type for a new plan", () => {
+        const result = financialPlanSchema.safeParse({
+            ...baseInput,
+            financeType: "",
+        });
+
+        expect(issuePaths(result)).toEqual(["financeType"]);
+    });
+
+    it("rejects an unknown Finance Type", () => {
+        const result = financialPlanSchema.safeParse({
+            ...baseInput,
+            financeType: "FAMILY",
+        });
+
+        expect(issuePaths(result)).toContain("financeType");
+    });
+
+    it("accepts Personal with no Business Entity", () => {
+        expect(
+            financialPlanSchema.safeParse({
+                ...baseInput,
+                financeType: "PERSONAL",
+                businessEntityId: "",
+            }).success
+        ).toBe(true);
+    });
+
+    it("blocks a Business plan without a Business Entity", () => {
+        const result = financialPlanSchema.safeParse({
+            ...baseInput,
+            financeType: "BUSINESS",
+            businessEntityId: "",
+        });
+
+        expect(issuePaths(result)).toEqual(["businessEntityId"]);
+    });
+
+    it("accepts a Business plan with a selected Business Entity", () => {
+        expect(
+            financialPlanSchema.safeParse({
+                ...baseInput,
+                financeType: "BUSINESS",
+                businessEntityId: "ent-1",
+            }).success
+        ).toBe(true);
+    });
+
+    it("lets an Unclassified legacy plan be saved unclassified only when allowed", () => {
+        const legacy = { ...baseInput, financeType: "" };
+
+        expect(
+            buildFinancialPlanSchema({ allowUnclassified: true }).safeParse(legacy).success
+        ).toBe(true);
+        expect(
+            buildFinancialPlanSchema({ allowUnclassified: false }).safeParse(legacy).success
+        ).toBe(false);
     });
 });

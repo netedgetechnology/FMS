@@ -1,6 +1,9 @@
-import type {
-    CsvImportType,
-    NormalizedTransactionCandidate,
+import {
+    validateCandidates,
+    withStatementCodes,
+    type CsvImportType,
+    type ImportValidationError,
+    type NormalizedTransactionCandidate,
 } from "@financeos/import-engine";
 
 import type { BaseFinanceScope } from "@/modules/categories/types";
@@ -124,6 +127,7 @@ export function encodeDraftPreview(
         duplicates,
         matchedLearnedRuleRowNumbers,
         customRuleState,
+        learnedMemoDirections,
         ...rest
     } = preview;
 
@@ -133,6 +137,13 @@ export function encodeDraftPreview(
         matchedLearnedRuleRowNumbers: Array.from(
             matchedLearnedRuleRowNumbers
         ),
+        ...(learnedMemoDirections && learnedMemoDirections.size > 0
+            ? {
+                  learnedMemoDirections: Array.from(
+                      learnedMemoDirections
+                  ),
+              }
+            : {}),
         ...(customRuleState
             ? {
                   customRuleState: {
@@ -176,6 +187,7 @@ export function encodeDraftState(
             direction: Array.from(overrides.direction),
             amount: Array.from(overrides.amount),
             skipped: Array.from(overrides.skipped),
+            includedMemoLines: Array.from(overrides.includedMemoLines),
         },
         selfLearningDisabledRows: Array.from(
             state.selfLearningDisabledRows
@@ -359,6 +371,7 @@ export function decodeDraftPreview(json: Json): ImportDraftPreview {
         duplicates,
         matchedLearnedRuleRowNumbers,
         customRuleState,
+        learnedMemoDirections,
         ...rest
     } = json;
 
@@ -401,6 +414,17 @@ export function decodeDraftPreview(json: Json): ImportDraftPreview {
             matchedLearnedRuleRowNumbers,
             "learned rows"
         ),
+        // Absent from drafts saved before memo-line learning: nothing is
+        // offered when such a memo line is included.
+        ...(learnedMemoDirections !== undefined
+            ? {
+                  learnedMemoDirections: decodeRowMap(
+                      learnedMemoDirections,
+                      "learned memo directions",
+                      isDirection
+                  ),
+              }
+            : {}),
         ...(decodedCustomRuleState
             ? { customRuleState: decodedCustomRuleState }
             : {}),
@@ -489,6 +513,15 @@ export function decodeDraftState(json: Json): ImportDraftState {
                 isFiniteNumber
             ),
             skipped: decodeRowNumberSet(overrides.skipped, "skipped rows"),
+            // Absent from drafts saved before memo lines existed: every
+            // memo line then starts skipped, its default.
+            includedMemoLines:
+                overrides.includedMemoLines === undefined
+                    ? new Set()
+                    : decodeRowNumberSet(
+                          overrides.includedMemoLines,
+                          "included memo lines"
+                      ),
         },
         selfLearningDisabledRows: decodeRowMap(
             json.selfLearningDisabledRows,
@@ -527,6 +560,132 @@ export function parseImportDraft(
         updatedAt: record.updatedAt,
         preview,
         state,
+    };
+}
+
+// A resumed draft whose rows are classified by the CURRENT statement-code
+// rules (see statementCodes.ts in @financeos/import-engine).
+//
+// A draft keeps the rows exactly as the preview had them when it was
+// built, so a draft saved by an older classifier lacks any statement-code
+// classification added since - e.g. an uncoded line (a row printed with no
+// posting code on a statement whose legend codes every posting) saved
+// before uncoded lines existed comes back as an unresolved "type could not
+// be determined" error that blocks the import, instead of a skipped
+// uncoded line.
+//
+// Only for a document that carries a statement-code legend (no other
+// draft is touched): withStatementCodes is re-run on the SAVED document -
+// the file is never re-read - over both saved row lists (the current rows
+// and the rows before custom rules), and the classification is attached
+// only to rows that have none. Nothing else on a row changes (amount,
+// date, description, reference, type, learned/custom-rule values), the
+// user's edits (state) are untouched and nothing is included: a newly
+// classified memo/uncoded line is skipped by default like in a fresh
+// preview, behind the same explicit include + double-counting warning.
+// Its saved type error is replaced by the current message for it. (Learned
+// and custom rules never set a row's type, so the type the classifier sees
+// on either saved list is the engine's own.) Returns `restored` itself
+// when nothing needed classifying.
+export function withRefreshedStatementCodes(
+    restored: RestoredImportDraft
+): RestoredImportDraft {
+    const preview = restored.preview;
+    const document = preview.document;
+
+    if (!document.statementCodes) {
+        return restored;
+    }
+
+    const refresh = (
+        candidates: NormalizedTransactionCandidate[]
+    ): NormalizedTransactionCandidate[] => {
+        const derived = withStatementCodes(document, candidates);
+        let next: NormalizedTransactionCandidate[] | null = null;
+
+        candidates.forEach((candidate, index) => {
+            const statementCode = derived[index]?.statementCode;
+
+            if (
+                candidate.statementCode ||
+                !statementCode ||
+                derived[index]?.rowNumber !== candidate.rowNumber
+            ) {
+                return;
+            }
+
+            next ??= candidates.slice();
+            next[index] = { ...candidate, statementCode };
+        });
+
+        return next ?? candidates;
+    };
+
+    const candidates = refresh(preview.candidates);
+    const state = preview.customRuleState;
+    const beforeCustomRules = state
+        ? refresh(state.candidatesBeforeCustomRules)
+        : null;
+
+    if (
+        candidates === preview.candidates &&
+        (!state || beforeCustomRules === state.candidatesBeforeCustomRules)
+    ) {
+        return restored;
+    }
+
+    // Rows whose classification changed: their saved type error is
+    // replaced by what validation says now (other errors are kept).
+    const changed = new Map<number, NormalizedTransactionCandidate>();
+
+    candidates.forEach((candidate, index) => {
+        if (candidate !== preview.candidates[index]) {
+            changed.set(candidate.rowNumber, candidate);
+        }
+    });
+
+    const replaced = new Set<number>();
+    const errors: ImportValidationError[] = [];
+
+    for (const error of preview.validation.errors) {
+        const candidate = changed.get(error.rowNumber);
+
+        if (!candidate || error.field !== "type") {
+            errors.push(error);
+            continue;
+        }
+
+        if (replaced.has(error.rowNumber)) {
+            continue;
+        }
+
+        replaced.add(error.rowNumber);
+        errors.push(
+            ...validateCandidates([candidate]).errors.filter(
+                current => current.field === "type"
+            )
+        );
+    }
+
+    return {
+        ...restored,
+        preview: {
+            ...preview,
+            candidates,
+            validation: {
+                ...preview.validation,
+                valid: errors.length === 0,
+                errors,
+            },
+            ...(state && beforeCustomRules
+                ? {
+                      customRuleState: {
+                          ...state,
+                          candidatesBeforeCustomRules: beforeCustomRules,
+                      },
+                  }
+                : {}),
+        },
     };
 }
 

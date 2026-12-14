@@ -1,6 +1,12 @@
 import { useMoneyFormatter, useDateFormatter } from "@/core/formatting";
 import { Eye, Pencil, Trash2 } from "lucide-react";
 
+import {
+    currentBudgetValues,
+    detectBudgetDrift,
+    liveVersionsOf,
+    localToday,
+} from "../services/budgetVersions";
 import type { Budget } from "../types";
 
 export interface BudgetTableProps {
@@ -42,6 +48,7 @@ export function BudgetTable({
 }: BudgetTableProps) {
     const formatMoney = useMoneyFormatter();
     const formatDate = useDateFormatter();
+    const today = localToday();
     return (
         <div className="overflow-x-auto">
             <table className="w-full text-left">
@@ -139,14 +146,20 @@ export function BudgetTable({
                                 </td>
 
                                 <td className="px-5 py-4">
+                                    {/* Phase B1: the values in force today. */}
                                     <div className="text-sm font-medium text-slate-800">
-                                        {formatMoney(budget.amount)}
+                                        {formatMoney(
+                                            currentBudgetValues(budget, today).amount
+                                        )}
                                     </div>
 
                                     <div className="mt-1 text-xs text-slate-400">
-                                        Alert at{" "}
+                                        {/* Phase B1: with several versions, earlier periods had their own thresholds. */}
+                                        {liveVersionsOf(budget).length > 1
+                                            ? "Current alert threshold: "
+                                            : "Alert at "}
                                         {
-                                            budget.alertThreshold
+                                            currentBudgetValues(budget, today).alertThreshold
                                         }
                                         %
                                     </div>
@@ -164,6 +177,15 @@ export function BudgetTable({
                                             ? "Active"
                                             : "Inactive"}
                                     </span>
+
+                                    {detectBudgetDrift(budget) && (
+                                        <span
+                                            title="Changed outside its version history - open View Budget to resolve"
+                                            className="ml-1.5 inline-flex rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700"
+                                        >
+                                            Needs review
+                                        </span>
+                                    )}
                                 </td>
 
                                 <td className="px-5 py-4">

@@ -41,6 +41,8 @@ export interface ViewFinancialPlanDialogProps {
      * when the link is dangling. Used only for integrity surfacing.
      */
     linkedGoal?: FinancialGoal | null;
+    /** Authoritative ownership read-out, e.g. "Business — <entity name>". */
+    ownershipLabel?: string;
     open: boolean;
     onOpenChange: (open: boolean) => void;
 }
@@ -94,6 +96,7 @@ export function ViewFinancialPlanDialog({
     currency,
     linkedGoalName,
     linkedGoal,
+    ownershipLabel,
     open,
     onOpenChange,
 }: ViewFinancialPlanDialogProps) {
@@ -163,6 +166,14 @@ export function ViewFinancialPlanDialog({
                         <Detail
                             label="Plan Name"
                             value={plan.name}
+                        />
+
+                        <Detail
+                            label="Ownership"
+                            value={
+                                ownershipLabel ??
+                                "Unclassified — needs review"
+                            }
                         />
 
                         <Detail

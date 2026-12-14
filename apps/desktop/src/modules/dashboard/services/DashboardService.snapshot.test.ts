@@ -280,7 +280,7 @@ function stubbedService(fetchLog: string[]) {
         })),
     });
     stub("loanService", { getAll: async () => loans });
-    stub("budgetService", { getAll: async () => [] });
+    stub("budgetService", { getAll: async () => [], getCategoryParentLinks: async () => [], getCreditCardAccountIds: async () => [], getRefundLinks: async () => [] });
     stub("goalService", { getAll: async () => [] });
     stub("investmentService", {
         getAll: async () => investments.map(i => ({ ...i, currencyId: "inr", investmentType: "Fund" })),

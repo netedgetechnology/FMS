@@ -201,3 +201,102 @@ export function validateFinancialPlanGoal(
 
     return { ok: true };
 }
+
+// -------------------- ownership (migration 058) --------------------
+
+export interface PlanOwnershipInput {
+    financeType: string | null;
+    businessEntityId: string | null;
+}
+
+/** The stored ownership of the plan being updated; omit for a new plan. */
+export interface PlanOwnershipExisting {
+    financeType: string | null;
+    businessEntityId: string | null;
+}
+
+/**
+ * Finance Type + Business Entity are the authoritative ownership of a
+ * plan, so they are validated explicitly and never inferred:
+ *  - a NEW plan must be Personal or Business;
+ *  - an update may leave a plan Unclassified only while it is still
+ *    Unclassified (a classified plan never reverts);
+ *  - Personal carries no entity;
+ *  - Business needs a live entity, and an ACTIVE one unless it is the
+ *    entity already saved on the plan (a later-deactivated entity is
+ *    preserved, never silently dropped).
+ * `entity` is the lookup of businessEntityId (null when missing or
+ * soft-deleted).
+ */
+export function validatePlanOwnership(
+    input: PlanOwnershipInput,
+    entity: { id: string; isActive: boolean } | null | undefined,
+    existing?: PlanOwnershipExisting | null
+): FinancialPlanReferenceCheck {
+    const { financeType, businessEntityId } = input;
+
+    if (financeType === null) {
+        if (!existing) {
+            return {
+                ok: false,
+                reason: "Finance Type is required. Choose Personal or Business.",
+            };
+        }
+        if (existing.financeType !== null) {
+            return {
+                ok: false,
+                reason: "A classified plan can't be made Unclassified again. Choose Personal or Business.",
+            };
+        }
+        if (businessEntityId !== null) {
+            return {
+                ok: false,
+                reason: "An unclassified plan can't have a Business Entity. Choose Business as the Finance Type.",
+            };
+        }
+        return { ok: true };
+    }
+
+    if (financeType !== "PERSONAL" && financeType !== "BUSINESS") {
+        return {
+            ok: false,
+            reason: "Finance Type must be Personal or Business.",
+        };
+    }
+
+    if (financeType === "PERSONAL") {
+        if (businessEntityId !== null) {
+            return {
+                ok: false,
+                reason: "A Personal plan can't have a Business Entity.",
+            };
+        }
+        return { ok: true };
+    }
+
+    if (businessEntityId === null) {
+        return {
+            ok: false,
+            reason: "Select the Business Entity that owns this Business plan.",
+        };
+    }
+
+    if (!entity || entity.id !== businessEntityId) {
+        return {
+            ok: false,
+            reason: "The selected Business Entity no longer exists.",
+        };
+    }
+
+    if (
+        !entity.isActive &&
+        existing?.businessEntityId !== businessEntityId
+    ) {
+        return {
+            ok: false,
+            reason: "The selected Business Entity is inactive. Choose an active Business Entity.",
+        };
+    }
+
+    return { ok: true };
+}

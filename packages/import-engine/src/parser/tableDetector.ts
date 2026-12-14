@@ -7,7 +7,7 @@
 // line that best explains a long, consistently-wide run of following rows
 // (the transaction table), regardless of bank/source.
 
-const CANDIDATE_DELIMITERS = [
+export const CANDIDATE_DELIMITERS = [
     ",",
     ";",
     "\t",
@@ -87,7 +87,7 @@ export function splitDelimitedLine(
 // A field that is (once punctuation/currency symbols are stripped)
 // nothing but digits - i.e. it looks like an amount, balance, or a piece
 // of a date, never a column label.
-function isNumericLikeField(field: string): boolean {
+export function isNumericLikeField(field: string): boolean {
     const stripped = field
         .trim()
         .replace(/[,.\-/:\s()₹$€£]/g, "");

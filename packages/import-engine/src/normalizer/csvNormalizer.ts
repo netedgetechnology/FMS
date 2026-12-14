@@ -27,8 +27,167 @@ function cleanText(value: unknown): string {
         .trim();
 }
 
+const MONTH_NUMBERS: Record<string, number> = {
+    jan: 1,
+    feb: 2,
+    mar: 3,
+    apr: 4,
+    may: 5,
+    jun: 6,
+    jul: 7,
+    aug: 8,
+    sep: 9,
+    oct: 10,
+    nov: 11,
+    dec: 12,
+};
+
+function toFullYear(year: string): number {
+    if (year.length === 4) {
+        return Number(year);
+    }
+
+    return Number(year) >= 70
+        ? 1900 + Number(year)
+        : 2000 + Number(year);
+}
+
+function isoDate(
+    year: number,
+    month: number,
+    day: number
+): string | null {
+    const date = new Date(
+        Date.UTC(year, month - 1, day)
+    );
+
+    if (
+        date.getUTCFullYear() !== year ||
+        date.getUTCMonth() !== month - 1 ||
+        date.getUTCDate() !== day
+    ) {
+        return null;
+    }
+
+    return [
+        String(year),
+        String(month).padStart(2, "0"),
+        String(day).padStart(2, "0"),
+    ].join("-");
+}
+
+// Statement date shapes parsed explicitly (day-first, as Indian bank
+// statements print them) instead of through the engine-dependent
+// `new Date(text)`: month-name dates ("21 Nov 2025", "21-Nov-25",
+// "Nov 21, 2025") and day-first numeric dates with a trailing time
+// ("21/11/2025 10:30:00"), which `new Date` would read month-first.
+function normalizeExplicitDate(
+    raw: string
+): string | null {
+    const text = raw
+        .replace(
+            /[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s?[ap]m)?$/i,
+            ""
+        )
+        .trim();
+
+    const dmy = text.match(
+        /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})$/
+    );
+
+    if (dmy && text !== raw) {
+        return isoDate(
+            toFullYear(dmy[3]),
+            Number(dmy[2]),
+            Number(dmy[1])
+        );
+    }
+
+    const dayMonthName = text.match(
+        /^(\d{1,2})[-/. ]?([a-z]{3})[a-z]*\.?[-/. ,]*(\d{4}|\d{2})$/i
+    );
+
+    if (dayMonthName) {
+        const month =
+            MONTH_NUMBERS[
+                dayMonthName[2].toLowerCase()
+            ];
+
+        return month
+            ? isoDate(
+                  toFullYear(dayMonthName[3]),
+                  month,
+                  Number(dayMonthName[1])
+              )
+            : null;
+    }
+
+    const monthNameDay = text.match(
+        /^([a-z]{3})[a-z]*\.?[-/ ](\d{1,2}),?[-/ ](\d{4})$/i
+    );
+
+    if (monthNameDay) {
+        const month =
+            MONTH_NUMBERS[
+                monthNameDay[1].toLowerCase()
+            ];
+
+        return month
+            ? isoDate(
+                  Number(monthNameDay[3]),
+                  month,
+                  Number(monthNameDay[2])
+              )
+            : null;
+    }
+
+    return null;
+}
+
+export type NumericDateOrder =
+    | "day-first"
+    | "month-first";
+
+const NUMERIC_DATE =
+    /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s?[ap]m)?)?$/i;
+
+// Day-first is the default (how Indian bank statements print dates). A
+// column is read month-first only when its own values prove it: no value
+// has a first part above 12, and at least one has a second part above 12
+// (e.g. "03/13/2026"). Decided once per column, so every row of a
+// statement is read the same way.
+export function detectNumericDateOrder(
+    values: unknown[]
+): NumericDateOrder {
+    let firstAbove12 = false;
+    let secondAbove12 = false;
+
+    for (const value of values) {
+        const match = cleanText(value).match(
+            NUMERIC_DATE
+        );
+
+        if (!match) {
+            continue;
+        }
+
+        if (Number(match[1]) > 12) {
+            firstAbove12 = true;
+        }
+
+        if (Number(match[2]) > 12) {
+            secondAbove12 = true;
+        }
+    }
+
+    return !firstAbove12 && secondAbove12
+        ? "month-first"
+        : "day-first";
+}
+
 function normalizeDate(
-    value: unknown
+    value: unknown,
+    order: NumericDateOrder = "day-first"
 ): string | null {
     const raw = cleanText(value);
 
@@ -37,57 +196,46 @@ function normalizeDate(
     }
 
     const isoMatch = raw.match(
-        /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/
+        /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/
     );
 
     if (isoMatch) {
-        const [, year, month, day] =
-            isoMatch;
-
-        return [
-            year,
-            month.padStart(2, "0"),
-            day.padStart(2, "0"),
-        ].join("-");
+        // An impossible date (2026-02-31) is null - surfaced as a
+        // validation error, never passed on as a date string.
+        return isoDate(
+            Number(isoMatch[1]),
+            Number(isoMatch[2]),
+            Number(isoMatch[3])
+        );
     }
 
-    const dmyMatch = raw.match(
-        /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/
-    );
+    // All-numeric d/m/y (or m/d/y) - with "/", "-" or "." separators and
+    // an optional time. Read in the order detected for the whole column
+    // (see detectNumericDateOrder); never through `new Date`, which reads
+    // "01.03.2026" month-first.
+    const numeric = raw.match(NUMERIC_DATE);
 
-    if (dmyMatch) {
-        const [, day, month, year] =
-            dmyMatch;
+    if (numeric) {
+        const first = Number(numeric[1]);
+        const second = Number(numeric[2]);
 
-        return [
-            year,
-            month.padStart(2, "0"),
-            day.padStart(2, "0"),
-        ].join("-");
+        return order === "month-first"
+            ? isoDate(
+                  toFullYear(numeric[3]),
+                  first,
+                  second
+              )
+            : isoDate(
+                  toFullYear(numeric[3]),
+                  second,
+                  first
+              );
     }
 
-    const shortYearMatch = raw.match(
-        /^(\d{1,2})[/-](\d{1,2})[/-](\d{2})$/
-    );
+    const explicit = normalizeExplicitDate(raw);
 
-    if (shortYearMatch) {
-        const [
-            ,
-            day,
-            month,
-            shortYear,
-        ] = shortYearMatch;
-
-        const numericYear =
-            Number(shortYear) >= 70
-                ? 1900 + Number(shortYear)
-                : 2000 + Number(shortYear);
-
-        return [
-            String(numericYear),
-            month.padStart(2, "0"),
-            day.padStart(2, "0"),
-        ].join("-");
+    if (explicit) {
+        return explicit;
     }
 
     const parsed = new Date(raw);
@@ -256,6 +404,18 @@ export function normalizeCsvRows(
     const headerIndex =
         createHeaderIndex(headers);
 
+    const dateOrder =
+        detectNumericDateOrder(
+            rows.map(row =>
+                getValue(
+                    row,
+                    mapping,
+                    "date",
+                    headerIndex
+                )
+            )
+        );
+
     return rows.map(row => {
         const description =
             getValue(
@@ -346,7 +506,8 @@ export function normalizeCsvRows(
                         mapping,
                         "date",
                         headerIndex
-                    )
+                    ),
+                    dateOrder
                 ),
 
             payee:

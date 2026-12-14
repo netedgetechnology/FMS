@@ -20,6 +20,11 @@ import type { BudgetLedgerEntry } from "./budgetSpending";
 //  - legitimate expense fees
 //
 // What is EXCLUDED:
+//  - PENDING transactions (Phase A4, D9) - when the caller opts in with
+//    `context.excludePending` (the Budgets engine always does). A pending
+//    row is not yet actual spending; it counts once it is CLEARED. The
+//    row and its status are never changed. A missing / unknown status
+//    counts (transactions.status defaults to CLEARED).
 //  - income (money in never adds to or reduces spending)
 //  - bank transfers - `type === "transfer"` - even when they carry a
 //    category and an amount (a transfer is a balance movement)
@@ -55,17 +60,22 @@ import type { BudgetLedgerEntry } from "./budgetSpending";
 //  maps that transaction id to its interest portion: only the interest
 //  counts as budget expense, the principal repayment never does.
 //
+// Phase A4 (credit-card payments): `creditCardAccountIds` must hold
+// EVERY credit-card account id, soft-deleted cards included
+// (BudgetService.getCreditCardAccountIds) - a payment made to a card
+// that was later deleted still points at it and is still not spending.
+//
 // Known model limitations (documented, deferred to a later phase - the
 // current schema cannot represent them without guessing):
 //  - a credit-card bill payment that carries NO `cardReference` (e.g.
 //    imported from a bank statement, or hand-entered without using the
-//    "Card Reference" picker) has no structured link to the card and
-//    still cannot be told apart from a real expense. A full fix needs a
-//    small schema field - a nullable `transfer_account_id` /
-//    counter-account on `transactions` - so every internal movement,
-//    not just those tagged via the card picker, is identifiable. That
-//    touches the transactions schema, form and import mapping and is
-//    intentionally out of scope here.
+//    "Card Reference" picker) and is filed under an ordinary EXPENSE
+//    category has no structured link to the card and still cannot be
+//    told apart from a real expense. Such a payment is excluded when it
+//    is recorded as a transfer or under a TRANSFER-type category (e.g.
+//    "Credit Card Payment") - both rules above. Telling the rest apart
+//    needs a counter-account link on `transactions` (schema, form and
+//    import change) - not inferred from amounts, dates or text here.
 //  - a bank debit that funds an investment (imported from a bank
 //    statement, not entered through the Investments module) has no
 //    field marking it as an investment contribution.
@@ -108,10 +118,28 @@ export interface BudgetSpendingContext {
      * core/accounting/transferClassification.ts.
      */
     transferCategoryIds?: ReadonlySet<string>;
+    /**
+     * Phase A4 (D9): leave PENDING transactions out - they are not yet
+     * actual spending. Opt-in so other callers of this classifier (e.g.
+     * Financial Plans) keep their own behaviour; the Budgets engine
+     * always sets it.
+     */
+    excludePending?: boolean;
+}
+
+/** Whether a stored transaction status is PENDING (case-insensitive). */
+export function isPendingTransactionStatus(
+    status: string | null | undefined
+): boolean {
+    return (
+        typeof status === "string" &&
+        status.trim().toUpperCase() === "PENDING"
+    );
 }
 
 export type BudgetTransactionReason =
     | "soft-deleted"
+    | "pending"
     | "not-an-expense"
     | "transfer"
     | "credit-card-payment"
@@ -151,6 +179,14 @@ export function classifyBudgetTransaction(
     // is a defensive second gate for callers passing repository rows.
     if (entry.deletedAt) {
         return EXCLUDED("soft-deleted");
+    }
+
+    // Phase A4 (D9): a pending transaction is not actual spending yet.
+    if (
+        context.excludePending &&
+        isPendingTransactionStatus(entry.status)
+    ) {
+        return EXCLUDED("pending");
     }
 
     // Direction gate (Phase 2 rule, unchanged). Income and transfers are

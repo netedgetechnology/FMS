@@ -51,6 +51,11 @@ const FALLBACK_RULES: FallbackRule[] = [
             /\bwithdrawal\b.*\bamt/i,
             /\bwithdrawn\b/i,
             /\bdr\b.*\bamt/i,
+            // "Withdrawal (Dr)", "Debit Amount(Dr.)" - the whole header,
+            // so the qualifier only ever confirms the debit side.
+            /^\s*(?:withdrawals?|debits?)(?:\s+(?:amount|amt\.?))?\s*\(\s*dr\.?\s*\)\s*$/i,
+            // "Money out" / "Paid out" (whole header only).
+            /^\s*(?:money|paid)\s+out\s*$/i,
         ],
     },
     {
@@ -61,6 +66,8 @@ const FALLBACK_RULES: FallbackRule[] = [
             /\bdeposit\b.*\bamt/i,
             /\bdeposited\b/i,
             /\bcr\b.*\bamt/i,
+            /^\s*(?:deposits?|credits?)(?:\s+(?:amount|amt\.?))?\s*\(\s*cr\.?\s*\)\s*$/i,
+            /^\s*(?:money|paid)\s+in\s*$/i,
         ],
     },
     {
@@ -81,6 +88,10 @@ const FALLBACK_RULES: FallbackRule[] = [
             /\bcheque\b.*\bref\b/i,
             /\bcheck\b.*\bref\b/i,
             /\bref\b.*\bno\b/i,
+            // "Cheque No", "Chq. No.", "Reference No", "Cheque
+            // No/Reference No", "Ref. Number" - a cheque/reference
+            // label directly followed by a number word.
+            /\b(?:cheque|chq|check|ref|reference)\b\.?\s*(?:no|num|number)\b/i,
             /\bref\b.*\bnum/i,
             /\btransaction\b.*\bid\b/i,
             /\btxn\b.*\bid\b/i,

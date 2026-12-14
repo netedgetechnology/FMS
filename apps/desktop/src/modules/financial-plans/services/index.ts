@@ -6,3 +6,7 @@ export * from "./planActuals";
 export * from "./PlanActualsService";
 export * from "./financialPlanListView";
 export * from "./financialPlanIntegrity";
+export * from "./financialPlanOwnershipView";
+export * from "./planOwnershipHints";
+export * from "./planDisplayOrder";
+export * from "./PlanDisplayOrderService";

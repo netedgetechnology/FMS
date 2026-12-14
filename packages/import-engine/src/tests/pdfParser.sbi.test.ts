@@ -457,13 +457,16 @@ describe("PDF parser - original foreign-currency amount printed in the narration
                 (r) => r.rowNumber === rowNumber,
             );
 
-            // Description | Amount | Type | Reference | Debit | Credit | Balance
+            // Description | Amount | Type | Reference | Debit | Credit | Balance | Statement Code
+            // (the statement prints a C/D code legend, so the document
+            // keeps each row's non-C/D posting code - none on these rows)
             expect(row?.values.slice(1)).toEqual([
                 description,
                 amount,
                 "DR",
                 "",
                 amount,
+                "",
                 "",
                 "",
             ]);
@@ -643,7 +646,7 @@ describe("balance validation still catches genuine mismatches", () => {
 // errors. They are now undated postings (see isUndatedPosting) sharing
 // the date of the row they are printed under.
 describe("PDF parser - undated fee/tax lines are never dropped", () => {
-    // Date | Description | Amount | Type | Reference | Debit | Credit | Balance
+    // Date | Description | Amount | Type | Reference | Debit | Credit | Balance | Statement Code
     it("August: rows 21 and 22 are the two fee lines, dated like row 20 above them; rows 20 and 23 are unchanged", async () => {
         mockState.text = loadSbiFixtureText();
 
@@ -652,10 +655,10 @@ describe("PDF parser - undated fee/tax lines are never dropped", () => {
             parsed.document.rows.map((r) => [r.rowNumber, r.values]),
         );
 
-        expect(rows.get(20)).toEqual(["15 Aug 26", "FIN CHARGE ON RETAIL (EXCL TAX 690.07)", "3833.71", "DR", "", "3833.71", "", ""]);
-        expect(rows.get(21)).toEqual(["15 Aug 26", "FORGN CURR MARKUP DB (EXCL TAX 171.11)", "950.58", "DR", "", "950.58", "", ""]);
-        expect(rows.get(22)).toEqual(["15 Aug 26", "IGST DB @ 18.00%", "873.72", "DR", "", "873.72", "", ""]);
-        expect(rows.get(23)).toEqual(["15 Jul 26", "E2E NETWORKS LIMITED BANGALORE IN (Pay in EMIs)", "17700.00", "DR", "", "17700.00", "", ""]);
+        expect(rows.get(20)).toEqual(["15 Aug 26", "FIN CHARGE ON RETAIL (EXCL TAX 690.07)", "3833.71", "DR", "", "3833.71", "", "", ""]);
+        expect(rows.get(21)).toEqual(["15 Aug 26", "FORGN CURR MARKUP DB (EXCL TAX 171.11)", "950.58", "DR", "", "950.58", "", "", ""]);
+        expect(rows.get(22)).toEqual(["15 Aug 26", "IGST DB @ 18.00%", "873.72", "DR", "", "873.72", "", "", ""]);
+        expect(rows.get(23)).toEqual(["15 Jul 26", "E2E NETWORKS LIMITED BANGALORE IN (Pay in EMIs)", "17700.00", "DR", "", "17700.00", "", "", ""]);
     });
 
     it("June: the two equivalent fee lines are rows too, and both statements' totals now equal their own Account Summary", async () => {

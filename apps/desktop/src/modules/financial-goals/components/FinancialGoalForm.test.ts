@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveDefaultCurrencyId } from "./FinancialGoalForm";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import {
+    GOAL_MODE_OPTIONS,
+    resolveDefaultCurrencyId,
+} from "./FinancialGoalForm";
 
 const INR = { id: "cur-inr", code: "INR" };
 const USD = { id: "cur-usd", code: "USD" };
@@ -51,5 +57,50 @@ describe("resolveDefaultCurrencyId", () => {
         expect(
             resolveDefaultCurrencyId([USD, EUR], "INR")
         ).toBe("");
+    });
+});
+
+describe("Goal Mode card selector", () => {
+    const form = readFileSync(
+        path.resolve(__dirname, "FinancialGoalForm.tsx"),
+        "utf-8"
+    );
+
+    it("offers exactly the six existing Goal Mode identifiers, in the original order", () => {
+        expect(GOAL_MODE_OPTIONS.map((o) => o.value)).toEqual([
+            "MANUAL",
+            "ACCOUNT_LINKED",
+            "DEBT_PAYOFF_LINKED",
+            "CATEGORY_CONTRIBUTION_LINKED",
+            "LOAN_PAYOFF_LINKED",
+            "INVESTMENT_LINKED",
+        ]);
+    });
+
+    it("each card has a title, the agreed short description and an icon", () => {
+        expect(
+            GOAL_MODE_OPTIONS.map((o) => [o.label, o.description])
+        ).toEqual([
+            ["Manual Entry", "Update your progress yourself."],
+            ["Account-linked", "Track balances from selected accounts."],
+            ["Debt Payoff", "Track reduction of outstanding debt."],
+            ["Category-linked", "Track transactions in selected categories."],
+            ["Loan Payoff", "Track outstanding loan principal."],
+            ["Investment-linked", "Track the value of investments."],
+        ]);
+        for (const option of GOAL_MODE_OPTIONS) {
+            expect(option.icon).toBeTruthy();
+        }
+    });
+
+    it("keeps native radios bound to goalMode (keyboard arrows, whole-card click, locked in Edit)", () => {
+        expect(form).toContain('role="radiogroup"');
+        expect(form).toMatch(
+            /type="radio"\s+value=\{option\.value\}\s+disabled=\{isEdit\}\s+\{\.\.\.register\("goalMode"\)\}/
+        );
+        expect(form).toContain("has-[input:focus-visible]:ring-2");
+        expect(form).toContain(
+            "Goal mode can't be changed after creation."
+        );
     });
 });

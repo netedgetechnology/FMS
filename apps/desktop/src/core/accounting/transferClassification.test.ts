@@ -140,7 +140,7 @@ describe("Dashboard", () => {
             accountService: stub(accounts),
             transactionService: stub(overrides.transactions ?? transactions),
             loanService: stub([]),
-            budgetService: stub([]),
+            budgetService: { getAll: async () => [], getCategoryParentLinks: async () => [], getCreditCardAccountIds: async () => [], getRefundLinks: async () => [] },
             goalService: stub([]),
             investmentService: stub([]),
             categoryService: stub(categories),

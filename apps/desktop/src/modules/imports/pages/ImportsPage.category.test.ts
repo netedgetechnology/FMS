@@ -176,7 +176,15 @@ describe("Category column renders in the Import Preview table", () => {
             "utf-8"
         );
 
-        expect(rowSource).toContain('aria-label="Category"');
+        // The Category column is the two-level picker, which keeps the
+        // same accessible name the old <select> had.
+        const pickerSource = readFileSync(
+            path.resolve(__dirname, "ImportCategoryPicker.tsx"),
+            "utf-8"
+        );
+
+        expect(rowSource).toContain("<ImportCategoryPicker");
+        expect(pickerSource).toContain('aria-label="Category"');
         expect(rowSource).toContain("withRowCategory(");
         expect(rowSource).toContain("onCategoryChange(");
         expect(source).toContain("onCategoryChange={handleCategoryOverride}");
@@ -230,8 +238,10 @@ describe("Category dropdown options (Categories module + existing Income/Expense
         ]);
     });
 
-    it("has an Uncategorized option whose value is empty (stored as null)", () => {
-        expect(UNCATEGORIZED_OPTION_LABEL).toBe("Uncategorized");
+    it("has a No category option whose value is empty (stored as null)", () => {
+        // Labelled "No category" so it is never confused with a real
+        // category that happens to be named "Uncategorized".
+        expect(UNCATEGORIZED_OPTION_LABEL).toBe("No category");
         expect(UNCATEGORIZED_OPTION_VALUE).toBe("");
     });
 
@@ -297,6 +307,7 @@ describe("Category dropdown options (Categories module + existing Income/Expense
             id: "cat-old",
             name: "Old Category (unavailable)",
             unavailable: true,
+            group: "income",
         });
         expect(withRowCategory(base, "deleted-id", categories, false)[0].name).toBe(
             UNAVAILABLE_CATEGORY_LABEL
@@ -796,7 +807,7 @@ describe("Category Scope is optional - the Import succeeds in every category/sco
 
     it("an out-of-scope category is shown as unavailable - not silently replaced", () => {
         const options = resolveImportCategoryOptions({ categories: scoped, mappings: [], account, direction: "expense", scope: "PERSONAL" });
-        expect(withRowCategory(options, "cat-hosting", scoped, false)[0]).toEqual({ id: "cat-hosting", name: "Hosting (unavailable)", unavailable: true });
+        expect(withRowCategory(options, "cat-hosting", scoped, false)[0]).toEqual({ id: "cat-hosting", name: "Hosting (unavailable)", unavailable: true, group: "expense" });
     });
 });
 

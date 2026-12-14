@@ -4,9 +4,16 @@ import type {
 } from "../types";
 
 import {
+    CANDIDATE_DELIMITERS,
     detectDelimiterAndHeader,
     splitDelimitedLine,
+    type CsvDelimiter,
 } from "./tableDetector";
+
+import {
+    detectTransactionTables,
+    type DetectedTransactionTable,
+} from "./transactionTableDetector";
 
 export function stripBom(content: string): string {
     return content.charCodeAt(0) === 0xfeff
@@ -112,6 +119,38 @@ function reconcileFieldCount(
     ];
 }
 
+// The strongest validated transaction table, trying the structurally
+// detected delimiter first, then the others.
+function findTransactionTable(
+    lines: string[],
+    preferredDelimiter: CsvDelimiter
+): {
+    delimiter: CsvDelimiter;
+    table: DetectedTransactionTable;
+} | null {
+    const delimiters = [
+        preferredDelimiter,
+        ...CANDIDATE_DELIMITERS.filter(
+            delimiter =>
+                delimiter !== preferredDelimiter
+        ),
+    ];
+
+    for (const delimiter of delimiters) {
+        const [best] = detectTransactionTables(
+            lines.map(line =>
+                splitDelimitedLine(line, delimiter)
+            )
+        );
+
+        if (best && best.transactionRowCount > 0) {
+            return { delimiter, table: best };
+        }
+    }
+
+    return null;
+}
+
 export function parseCsv(
     content: string
 ): CsvDocument {
@@ -126,8 +165,44 @@ export function parseCsv(
         };
     }
 
-    const { delimiter, headerIndex, bodyLength } =
+    const structural =
         detectDelimiterAndHeader(lines);
+
+    // A recognized transaction header whose rows hold dates and amounts
+    // (see transactionTableDetector.ts) beats the width-only heuristic,
+    // which a metadata line as wide as the table can fool. Without one,
+    // the structural result is used exactly as before.
+    const table = findTransactionTable(
+        lines,
+        structural.delimiter
+    );
+
+    if (table) {
+        const headers = splitDelimitedLine(
+            lines[table.table.headerIndex],
+            table.delimiter
+        ).map(header => header.trim());
+
+        return {
+            headers,
+            rows: table.table.bodyIndexes.map(
+                index => ({
+                    rowNumber: index + 1,
+                    values: reconcileFieldCount(
+                        splitDelimitedLine(
+                            lines[index],
+                            table.delimiter
+                        ),
+                        headers.length,
+                        table.delimiter
+                    ),
+                })
+            ),
+        };
+    }
+
+    const { delimiter, headerIndex, bodyLength } =
+        structural;
 
     const headerLine = lines[headerIndex];
 

@@ -2,23 +2,36 @@ import {
     useCallback,
     useMemo,
     useState,
+    type ReactNode,
 } from "react";
-import { Plus, Search } from "lucide-react";
+import {
+    Briefcase,
+    Building2,
+    CircleDashed,
+    Layers3,
+    Plus,
+    Search,
+    User,
+} from "lucide-react";
 
 import { EmptyState, PageHeader } from "@/components/common";
 import { useMoneyFormatter } from "@/core/formatting";
+import { useDisplaySettings } from "@/core/formatting/useDisplaySettings";
 
+import { useBusinessEntities } from "@/modules/business-entities/hooks";
 import { useCurrencies } from "@/modules/currencies/hooks/useCurrencies";
 import { useFinancialGoals } from "@/modules/financial-goals/hooks";
 
 import {
     useFinancialPlans,
     usePlanActualsBatch,
+    usePlanDisplayOrder,
 } from "../hooks";
 
 import {
     AddFinancialPlanDialog,
     ArchiveFinancialPlanDialog,
+    AssignPlanOwnershipDialog,
     DeleteFinancialPlanDialog,
     EditFinancialPlanDialog,
     FinancialPlanTable,
@@ -27,9 +40,18 @@ import {
 } from "../components";
 
 import {
+    ALL_BUSINESS_ENTITIES,
+    DEFAULT_PLAN_OWNERSHIP_FILTER,
+    PERSONAL_ORDER_SECTION,
+    businessOrderSection,
+    type PlanOrderSection,
+    PLAN_OWNERSHIP_SCOPES,
+    buildPlanOwnershipView,
     checkPlanGoalIntegrity,
-    countPlansByStatus,
-    countPlansNeedingAttention,
+    describePlanOwnership,
+    planEntityFilterOptions,
+    type PlanGroupSummary,
+    type PlanOwnershipFilter,
 } from "../services";
 
 import type { FinancialPlan } from "../types";
@@ -47,6 +69,18 @@ export default function FinancialPlansPage() {
     } = useCurrencies();
 
     const { goals } = useFinancialGoals();
+
+    const { businessEntities } = useBusinessEntities();
+
+    const { defaultCurrency } = useDisplaySettings();
+
+    // Manual display order (Personal, and each Business Entity, separately).
+    const {
+        orders: planOrders,
+        loaded: planOrdersLoaded,
+        savingSection,
+        saveSectionOrder,
+    } = usePlanDisplayOrder();
 
     const {
         resultsByPlanId,
@@ -80,6 +114,17 @@ export default function FinancialPlansPage() {
         [goals]
     );
 
+    const entityNameById = useMemo(
+        () =>
+            new Map(
+                businessEntities.map(entity => [
+                    entity.id,
+                    entity.name,
+                ])
+            ),
+        [businessEntities]
+    );
+
     /** Plans whose Goal link has drifted (deleted / currency mismatch). */
     const goalDriftPlanIds = useMemo(() => {
         const ids = new Set<string>();
@@ -98,16 +143,6 @@ export default function FinancialPlansPage() {
         return ids;
     }, [plans, goalById]);
 
-    const attentionCount = useMemo(
-        () =>
-            countPlansNeedingAttention(
-                plans,
-                resultsByPlanId,
-                goalDriftPlanIds
-            ),
-        [plans, resultsByPlanId, goalDriftPlanIds]
-    );
-
     /** Non-archived plans that need attention, for the row indicator. */
     const attentionPlanIds = useMemo(() => {
         const ids = new Set<string>();
@@ -125,6 +160,12 @@ export default function FinancialPlansPage() {
         }
         return ids;
     }, [plans, resultsByPlanId, goalDriftPlanIds]);
+
+    // Fresh page state every time the page opens: All Plans.
+    const [ownershipFilter, setOwnershipFilter] =
+        useState<PlanOwnershipFilter>(
+            DEFAULT_PLAN_OWNERSHIP_FILTER
+        );
 
     const [search, setSearch] = useState("");
     const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -146,6 +187,9 @@ export default function FinancialPlansPage() {
     const [archivingPlan, setArchivingPlan] =
         useState<FinancialPlan | null>(null);
 
+    const [assigningPlan, setAssigningPlan] =
+        useState<FinancialPlan | null>(null);
+
     const currencyMap = useMemo(
         () =>
             new Map(
@@ -157,129 +201,157 @@ export default function FinancialPlansPage() {
         [currencies]
     );
 
-    const statusCounts = useMemo(
-        () => countPlansByStatus(plans),
-        [plans]
+    // Summaries follow the ownership filter; search narrows the tables
+    // only (as before). Neither changes any stored plan.
+    const view = useMemo(
+        () =>
+            buildPlanOwnershipView(
+                plans,
+                ownershipFilter,
+                businessEntities,
+                {
+                    attentionPlanIds,
+                    currencies,
+                    defaultCurrencyCode: defaultCurrency,
+                },
+                planOrders
+            ),
+        [
+            planOrders,
+            plans,
+            ownershipFilter,
+            businessEntities,
+            attentionPlanIds,
+            currencies,
+            defaultCurrency,
+        ]
     );
 
-    const filteredPlans = useMemo(() => {
-        const query = search.trim().toLowerCase();
+    const entityFilterOptions = useMemo(
+        () =>
+            planEntityFilterOptions(
+                plans,
+                businessEntities
+            ),
+        [plans, businessEntities]
+    );
 
-        if (!query) {
-            return plans;
-        }
+    const matchesSearch = useCallback(
+        (plan: FinancialPlan) => {
+            const query = search.trim().toLowerCase();
 
-        return plans.filter(plan =>
-            [
+            if (!query) {
+                return true;
+            }
+
+            return [
                 plan.name,
                 plan.planType,
                 plan.status,
                 plan.startDate,
                 plan.endDate ?? "",
                 currencyMap.get(plan.currencyId)?.code ?? "",
+                describePlanOwnership(plan, entityNameById),
             ]
                 .join(" ")
                 .toLowerCase()
-                .includes(query)
-        );
-    }, [plans, search, currencyMap]);
+                .includes(query);
+        },
+        [search, currencyMap, entityNameById]
+    );
 
     const formatMoneyValue = useMoneyFormatter();
 
-    // Amount cards are shown in a single currency scope - mirrors the
-    // established multi-currency pattern used by the dashboard's budget
-    // overview (resolveBudgetCurrencyScopes): the default currency when
-    // plans exist in it, otherwise the first currency (alphabetically,
-    // default-first) that plans actually use. Amounts are never summed
-    // or converted across currencies.
-    const primaryCurrencyId = useMemo(() => {
-        const distinctIds = Array.from(
-            new Set(plans.map(plan => plan.currencyId))
-        );
-
-        if (distinctIds.length === 0) {
-            const fallback =
-                currencies.find(
-                    currency => currency.isDefault
-                ) ?? currencies[0];
-            return fallback?.id ?? null;
-        }
-
-        return distinctIds.sort((a, b) => {
-            const left = currencyMap.get(a);
-            const right = currencyMap.get(b);
-
-            if (left?.isDefault && !right?.isDefault) {
-                return -1;
-            }
-            if (right?.isDefault && !left?.isDefault) {
-                return 1;
-            }
-            return (left?.code ?? a).localeCompare(
-                right?.code ?? b
-            );
-        })[0];
-    }, [plans, currencies, currencyMap]);
-
-    const primaryCurrency = primaryCurrencyId
-        ? currencyMap.get(primaryCurrencyId)
-        : undefined;
-
-    const currencyScopePlans = useMemo(
-        () =>
-            primaryCurrencyId
-                ? plans.filter(
-                      plan =>
-                          plan.currencyId ===
-                          primaryCurrencyId
-                  )
-                : [],
-        [plans, primaryCurrencyId]
+    const formatTarget = useCallback(
+        (amount: number, code: string) =>
+            formatMoneyValue(amount, code),
+        [formatMoneyValue]
     );
 
-    const hasOtherCurrencies =
-        currencyScopePlans.length < plans.length;
+    const tableProps = {
+        currencies: currencyMap,
+        actualsByPlanId: resultsByPlanId,
+        actualsLoading,
+        attentionPlanIds,
+        onView: setViewingPlan,
+        onEdit: setEditingPlan,
+        onDelete: setDeletingPlan,
+        onManageComponents: setManagingPlan,
+        onArchiveToggle: setArchivingPlan,
+    };
 
-    /** Target-amount totals for the summary cards' secondary values,
-     *  scoped to primaryCurrencyId only - never summed across
-     *  currencies. */
-    const amountSummary = useMemo(() => {
-        let totalTarget = 0;
-        let activeTarget = 0;
-        let completedTarget = 0;
-        let attentionTarget = 0;
+    const renderPlans = (
+        groupPlans: FinancialPlan[],
+        emptyText: string,
+        options: {
+            assign?: boolean;
+            /** Order section of this table; omitted for Unclassified (not ordered). */
+            orderSection?: PlanOrderSection;
+            orderLabel?: string;
+        } = {}
+    ) => {
+        const visible = groupPlans.filter(matchesSearch);
+        // A drop saves the section's COMPLETE order, so dragging is only
+        // offered while the table shows the whole section: never on a
+        // search-narrowed list, whose hidden plans' positions would be guessed.
+        const showsWholeSection = visible.length === groupPlans.length;
+        const orderSection = options.orderSection;
+        const reorder = orderSection
+            ? {
+                  sectionLabel: options.orderLabel ?? "this section",
+                  enabled:
+                      showsWholeSection &&
+                      planOrdersLoaded &&
+                      savingSection === null,
+                  disabledReason: !showsWholeSection
+                      ? "Clear the search to reorder plans - the full list must be visible."
+                      : savingSection !== null
+                        ? "Saving the previous reorder..."
+                        : "Loading the saved order...",
+                  onReorder: (orderedIds: string[]) => {
+                      void saveSectionOrder(orderSection, orderedIds);
+                  },
+              }
+            : undefined;
 
-        for (const plan of currencyScopePlans) {
-            const target = plan.targetAmount ?? 0;
-            totalTarget += target;
-
-            if (plan.status === "ACTIVE") {
-                activeTarget += target;
-            }
-            if (plan.status === "COMPLETED") {
-                completedTarget += target;
-            }
-            if (attentionPlanIds.has(plan.id)) {
-                attentionTarget += target;
-            }
+        if (groupPlans.length === 0) {
+            return (
+                <p className="px-5 py-8 text-center text-sm text-slate-400">
+                    {emptyText}
+                </p>
+            );
         }
 
-        return {
-            totalTarget,
-            activeTarget,
-            completedTarget,
-            attentionTarget,
-        };
-    }, [currencyScopePlans, attentionPlanIds]);
+        if (visible.length === 0) {
+            return (
+                <p className="px-5 py-8 text-center text-sm text-slate-400">
+                    No plans here match your search.
+                </p>
+            );
+        }
 
-    const formatCardAmount = (amount: number) =>
-        primaryCurrency
-            ? formatMoneyValue(amount, primaryCurrency.code)
-            : "—";
+        return (
+            <FinancialPlanTable
+                {...tableProps}
+                plans={visible}
+                reorder={reorder}
+                onAssignOwnership={
+                    options.assign
+                        ? setAssigningPlan
+                        : undefined
+                }
+            />
+        );
+    };
+
+    const isBusinessScope = ownershipFilter.scope === "BUSINESS";
+    const selectedEntityId = isBusinessScope
+        ? ownershipFilter.entityId
+        : ALL_BUSINESS_ENTITIES;
 
     return (
         <div className="min-h-full bg-white">
-            <div className="mx-auto w-full max-w-[1400px] px-8 py-8">
+            <div className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
 
                 <PageHeader
                     title="Financial Plans"
@@ -296,196 +368,316 @@ export default function FinancialPlansPage() {
                     }
                 />
 
-                <div className="mt-8 grid grid-cols-2 gap-4 lg:grid-cols-4">
-                    <PlanSummaryCard
-                        title="Total Plans"
-                        count={statusCounts.ALL}
-                        amount={formatCardAmount(
-                            amountSummary.totalTarget
-                        )}
-                    />
-
-                    <PlanSummaryCard
-                        title="Active Plans"
-                        count={statusCounts.ACTIVE}
-                        amount={formatCardAmount(
-                            amountSummary.activeTarget
-                        )}
-                    />
-
-                    <PlanSummaryCard
-                        title="Needs Attention"
-                        count={attentionCount}
-                        amount={formatCardAmount(
-                            amountSummary.attentionTarget
-                        )}
-                        emphasis={attentionCount > 0}
-                    />
-
-                    <PlanSummaryCard
-                        title="Completed Plans"
-                        count={statusCounts.COMPLETED}
-                        amount={formatCardAmount(
-                            amountSummary.completedTarget
-                        )}
-                    />
-                </div>
-
-                {hasOtherCurrencies && (
-                    <p className="mt-2 text-xs text-slate-400">
-                        Showing totals in{" "}
-                        {primaryCurrency?.code ??
-                            "the default currency"}{" "}
-                        only — plans in other currencies
-                        are not included.
-                    </p>
-                )}
-
-                <section className="mt-8 rounded-2xl border border-slate-100 bg-white">
-
-                    <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 px-5 py-4">
-                        <div className="flex items-center gap-3">
-                            {attentionCount > 0 && (
-                                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700">
-                                    {attentionCount}{" "}
-                                    {attentionCount ===
-                                    1
-                                        ? "plan needs"
-                                        : "plans need"}{" "}
-                                    attention
-                                </span>
-                            )}
-                        </div>
-
-                        <div className="flex flex-wrap items-start justify-end gap-3">
-                            {isSearchOpen && (
-                                <div
-                                    className="
-                                        flex
-                                        h-11
-                                        w-[315px]
-                                        items-center
-                                        rounded-2xl
-                                        border
-                                        border-slate-200
-                                        bg-slate-50
-                                        px-4
-                                        transition-all
-                                        duration-200
-                                        focus-within:border-slate-300
-                                        focus-within:bg-white
-                                        focus-within:shadow-sm
-                                    "
-                                >
-                                    <input
-                                        type="search"
-                                        autoFocus
-                                        value={search}
-                                        onChange={event =>
-                                            setSearch(
-                                                event
-                                                    .target
-                                                    .value
-                                            )
+                {/* Ownership filter + search */}
+                <div
+                    className="mt-6 flex flex-wrap items-center justify-between gap-3"
+                    data-testid="plan-ownership-filter"
+                >
+                    <div className="flex flex-wrap items-center gap-3">
+                        <div
+                            role="tablist"
+                            aria-label="Plan ownership"
+                            className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1"
+                        >
+                            {PLAN_OWNERSHIP_SCOPES.map(scope => {
+                                const selected =
+                                    ownershipFilter.scope ===
+                                    scope.value;
+                                return (
+                                    <button
+                                        key={scope.value}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={selected}
+                                        data-scope={scope.value}
+                                        onClick={() =>
+                                            setOwnershipFilter({
+                                                scope: scope.value,
+                                                entityId:
+                                                    ALL_BUSINESS_ENTITIES,
+                                            })
                                         }
-                                        placeholder="Search financial plans..."
-                                        className="
-                                            w-full
-                                            bg-transparent
-                                            text-sm
-                                            text-slate-700
-                                            outline-none
-                                            placeholder:text-slate-400
-                                        "
-                                    />
-                                </div>
-                            )}
-
-                            <button
-                                type="button"
-                                onClick={() =>
-                                    setIsSearchOpen(
-                                        open => !open
-                                    )
-                                }
-                                aria-label="Search financial plans"
-                                aria-expanded={
-                                    isSearchOpen
-                                }
-                                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-slate-500 transition-all duration-200 hover:border-slate-300 hover:bg-white hover:text-slate-700"
-                            >
-                                <Search size={18} />
-                            </button>
+                                        className={`h-9 rounded-lg px-4 text-sm font-medium transition-colors ${
+                                            selected
+                                                ? "bg-white text-slate-900 shadow-sm"
+                                                : "text-slate-500 hover:text-slate-800"
+                                        }`}
+                                    >
+                                        {scope.label}
+                                    </button>
+                                );
+                            })}
                         </div>
+
+                        {isBusinessScope && (
+                            <select
+                                aria-label="Business Entity"
+                                data-testid="plan-entity-filter"
+                                value={selectedEntityId}
+                                onChange={event =>
+                                    setOwnershipFilter({
+                                        scope: "BUSINESS",
+                                        entityId:
+                                            event.target.value,
+                                    })
+                                }
+                                className="h-10 min-w-[220px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-700 outline-none focus:border-slate-400"
+                            >
+                                <option value={ALL_BUSINESS_ENTITIES}>
+                                    All Business Entities
+                                </option>
+                                {entityFilterOptions.map(option => (
+                                    <option
+                                        key={option.id}
+                                        value={option.id}
+                                    >
+                                        {option.label}
+                                    </option>
+                                ))}
+                            </select>
+                        )}
                     </div>
 
-                    {loading && (
-                        <div className="flex min-h-[240px] items-center justify-center">
-                            <p className="text-sm text-slate-400">
-                                Loading financial plans...
-                            </p>
-                        </div>
-                    )}
-
-                    {!loading && error && (
-                        <div className="flex min-h-[240px] items-center justify-center">
-                            <p className="text-sm text-red-500">
-                                {error}
-                            </p>
-                        </div>
-                    )}
-
-                    {!loading &&
-                        !error &&
-                        plans.length === 0 && (
-                            <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 px-6 py-12">
-                                <EmptyState
-                                    title="No financial plans yet"
-                                    description="Create your first financial plan to start organizing your financial objectives."
+                    <div className="flex flex-wrap items-start justify-end gap-3">
+                        {isSearchOpen && (
+                            <div className="flex h-10 w-full items-center rounded-xl border border-slate-200 bg-slate-50 px-4 transition-all duration-200 focus-within:border-slate-300 focus-within:bg-white focus-within:shadow-sm sm:w-[315px]">
+                                <input
+                                    type="search"
+                                    autoFocus
+                                    value={search}
+                                    onChange={event =>
+                                        setSearch(
+                                            event.target.value
+                                        )
+                                    }
+                                    placeholder="Search financial plans..."
+                                    className="w-full bg-transparent text-sm text-slate-700 outline-none placeholder:text-slate-400"
                                 />
                             </div>
                         )}
 
-                    {!loading &&
-                        !error &&
-                        plans.length > 0 &&
-                        filteredPlans.length === 0 && (
-                            <div className="flex min-h-[180px] items-center justify-center">
-                                <p className="text-sm text-slate-400">
-                                    No financial plans match your search.
-                                </p>
-                            </div>
+                        <button
+                            type="button"
+                            onClick={() =>
+                                setIsSearchOpen(open => !open)
+                            }
+                            aria-label="Search financial plans"
+                            aria-expanded={isSearchOpen}
+                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-500 transition-all duration-200 hover:border-slate-300 hover:bg-white hover:text-slate-700"
+                        >
+                            <Search size={18} />
+                        </button>
+                    </div>
+                </div>
+
+                {loading && (
+                    <div className="flex min-h-[240px] items-center justify-center">
+                        <p className="text-sm text-slate-400">
+                            Loading financial plans...
+                        </p>
+                    </div>
+                )}
+
+                {!loading && error && (
+                    <div className="flex min-h-[240px] items-center justify-center">
+                        <p className="text-sm text-red-500">
+                            {error}
+                        </p>
+                    </div>
+                )}
+
+                {!loading && !error && plans.length === 0 && (
+                    <div className="mt-6 rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 px-6 py-12">
+                        <EmptyState
+                            title="No financial plans yet"
+                            description="Create your first financial plan to start organizing your financial objectives."
+                        />
+                    </div>
+                )}
+
+                {!loading && !error && plans.length > 0 && (
+                    <div className="mt-6 space-y-8">
+
+                        {/* Overall summary - All Plans only */}
+                        {view.overall && (
+                            <section
+                                data-testid="plans-overall-summary"
+                                aria-labelledby="plans-overall-heading"
+                            >
+                                <div className="flex flex-wrap items-end justify-between gap-2">
+                                    <div className="flex items-center gap-2.5">
+                                        <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-white">
+                                            <Layers3 size={16} />
+                                        </span>
+                                        <div>
+                                            <h2
+                                                id="plans-overall-heading"
+                                                className="text-base font-semibold text-slate-900"
+                                            >
+                                                Overall Summary
+                                            </h2>
+                                            <p className="text-xs text-slate-500">
+                                                Personal and Business plans combined
+                                            </p>
+                                        </div>
+                                    </div>
+
+                                    {view.unclassifiedCount > 0 && (
+                                        <span
+                                            data-testid="plans-unclassified-chip"
+                                            className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600"
+                                        >
+                                            <CircleDashed size={13} />
+                                            {view.unclassifiedCount}{" "}
+                                            unclassified{" "}
+                                            {view.unclassifiedCount === 1
+                                                ? "plan"
+                                                : "plans"}{" "}
+                                            not included — needs review
+                                        </span>
+                                    )}
+                                </div>
+
+                                <SummaryCards
+                                    summary={view.overall}
+                                    formatTarget={formatTarget}
+                                    size="lg"
+                                    testId="overall"
+                                />
+                            </section>
                         )}
 
-                    {!loading &&
-                        !error &&
-                        filteredPlans.length > 0 && (
-                            <div className="overflow-hidden rounded-b-2xl">
-                                <FinancialPlanTable
-                                    plans={filteredPlans}
-                                    currencies={currencyMap}
-                                    actualsByPlanId={
-                                        resultsByPlanId
-                                    }
-                                    actualsLoading={
-                                        actualsLoading
-                                    }
-                                    attentionPlanIds={
-                                        attentionPlanIds
-                                    }
-                                    onView={setViewingPlan}
-                                    onEdit={setEditingPlan}
-                                    onDelete={setDeletingPlan}
-                                    onManageComponents={
-                                        setManagingPlan
-                                    }
-                                    onArchiveToggle={
-                                        setArchivingPlan
-                                    }
+                        {/* Personal */}
+                        {view.personal && (
+                            <OwnershipSection
+                                testId="plans-personal-section"
+                                accent="personal"
+                                icon={<User size={16} />}
+                                title="Personal Financial Plans"
+                                subtitle="Plans you own personally"
+                            >
+                                <SummaryCards
+                                    summary={view.personal.summary}
+                                    formatTarget={formatTarget}
+                                    size="sm"
+                                    testId="personal"
                                 />
-                            </div>
+                                <div className="mt-4 overflow-hidden rounded-xl border border-slate-100 bg-white">
+                                    {renderPlans(
+                                        view.personal.plans,
+                                        "No Personal plans yet.",
+                                        {
+                                            orderSection: PERSONAL_ORDER_SECTION,
+                                            orderLabel: "Personal Financial Plans",
+                                        }
+                                    )}
+                                </div>
+                            </OwnershipSection>
                         )}
-                </section>
+
+                        {/* Business */}
+                        {view.business && (
+                            <OwnershipSection
+                                testId="plans-business-section"
+                                accent="business"
+                                icon={<Briefcase size={16} />}
+                                title="Business Financial Plans"
+                                subtitle={
+                                    view.business.summary
+                                        ? "Grouped by Business Entity"
+                                        : "Selected Business Entity"
+                                }
+                            >
+                                {view.business.summary && (
+                                    <SummaryCards
+                                        summary={view.business.summary}
+                                        formatTarget={formatTarget}
+                                        size="sm"
+                                        testId="business"
+                                    />
+                                )}
+
+                                {view.business.entities.length === 0 ? (
+                                    <p className="mt-4 rounded-xl border border-dashed border-slate-200 px-5 py-8 text-center text-sm text-slate-400">
+                                        No Business plans yet.
+                                    </p>
+                                ) : (
+                                    <div className="mt-4 space-y-5">
+                                        {view.business.entities.map(group => (
+                                            <div
+                                                key={group.entityId}
+                                                data-testid="plans-entity-group"
+                                                data-entity-id={group.entityId}
+                                                className="rounded-xl border border-slate-100 bg-white p-4 shadow-sm sm:p-5"
+                                            >
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-50 text-violet-700">
+                                                        <Building2 size={15} />
+                                                    </span>
+                                                    <h3 className="text-sm font-semibold text-slate-900">
+                                                        {group.name}
+                                                    </h3>
+                                                    {group.inactive && (
+                                                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                                                            Inactive entity
+                                                        </span>
+                                                    )}
+                                                    {group.missing && (
+                                                        <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                                                            Entity not found
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                <SummaryCards
+                                                    summary={group.summary}
+                                                    formatTarget={formatTarget}
+                                                    size="xs"
+                                                    testId="entity"
+                                                />
+
+                                                <div className="mt-4 overflow-hidden rounded-lg border border-slate-100">
+                                                    {renderPlans(
+                                                        group.plans,
+                                                        "No plans for this Business Entity yet.",
+                                                        {
+                                                            orderSection: businessOrderSection(group.entityId),
+                                                            orderLabel: `${group.name} plans`,
+                                                        }
+                                                    )}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </OwnershipSection>
+                        )}
+
+                        {/* Unclassified / Needs Review - All Plans only */}
+                        {view.unclassified &&
+                            view.unclassified.plans.length > 0 && (
+                                <OwnershipSection
+                                    testId="plans-unclassified-section"
+                                    accent="neutral"
+                                    icon={<CircleDashed size={16} />}
+                                    title="Unclassified / Needs Review"
+                                    subtitle={`${view.unclassified.plans.length} ${
+                                        view.unclassified.plans.length === 1
+                                            ? "plan has"
+                                            : "plans have"
+                                    } no Personal or Business ownership yet. They are not included in any total above. Use Assign to classify each one.`}
+                                >
+                                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                                        {renderPlans(
+                                            view.unclassified.plans,
+                                            "",
+                                            { assign: true }
+                                        )}
+                                    </div>
+                                </OwnershipSection>
+                            )}
+                    </div>
+                )}
 
                 <AddFinancialPlanDialog
                     currencies={currencies}
@@ -517,6 +709,14 @@ export default function FinancialPlansPage() {
                               ) ?? null
                             : null
                     }
+                    ownershipLabel={
+                        viewingPlan
+                            ? describePlanOwnership(
+                                  viewingPlan,
+                                  entityNameById
+                              )
+                            : undefined
+                    }
                     open={viewingPlan !== null}
                     onOpenChange={open => {
                         if (!open) {
@@ -532,6 +732,31 @@ export default function FinancialPlansPage() {
                     onOpenChange={open => {
                         if (!open) {
                             setEditingPlan(null);
+                        }
+                    }}
+                    onSuccess={refreshAll}
+                />
+
+                <AssignPlanOwnershipDialog
+                    plan={assigningPlan}
+                    currency={
+                        assigningPlan
+                            ? currencyMap.get(
+                                  assigningPlan.currencyId
+                              )
+                            : undefined
+                    }
+                    linkedGoalName={
+                        assigningPlan?.goalId
+                            ? goalNameById.get(
+                                  assigningPlan.goalId
+                              )
+                            : undefined
+                    }
+                    open={assigningPlan !== null}
+                    onOpenChange={open => {
+                        if (!open) {
+                            setAssigningPlan(null);
                         }
                     }}
                     onSuccess={refreshAll}
@@ -576,43 +801,194 @@ export default function FinancialPlansPage() {
     );
 }
 
-/**
- * Plan-count card with a smaller, secondary target-amount line
- * underneath. StatCard (@/components/common) only supports one value,
- * so this local variant covers the count + amount pairing without
- * changing the shared component.
- */
-function PlanSummaryCard({
+const SECTION_ACCENTS = {
+    personal: {
+        border: "border-blue-100",
+        bar: "bg-blue-500",
+        icon: "bg-blue-50 text-blue-700",
+    },
+    business: {
+        border: "border-violet-100",
+        bar: "bg-violet-500",
+        icon: "bg-violet-50 text-violet-700",
+    },
+    neutral: {
+        border: "border-slate-200",
+        bar: "bg-slate-300",
+        icon: "bg-slate-100 text-slate-600",
+    },
+} as const;
+
+function OwnershipSection({
+    testId,
+    accent,
+    icon,
     title,
-    count,
-    amount,
-    emphasis = false,
+    subtitle,
+    children,
 }: {
+    testId: string;
+    accent: keyof typeof SECTION_ACCENTS;
+    icon: ReactNode;
     title: string;
-    count: number;
-    amount: string;
-    emphasis?: boolean;
+    subtitle: string;
+    children: ReactNode;
 }) {
+    const colors = SECTION_ACCENTS[accent];
+
     return (
-        <div className="rounded-xl border-transparent bg-white p-5 shadow-sm">
-            <div className="text-sm text-slate-500">
-                {title}
+        <section
+            data-testid={testId}
+            className={`relative overflow-hidden rounded-2xl border ${colors.border} bg-slate-50/40 p-4 sm:p-5`}
+        >
+            <span
+                aria-hidden
+                className={`absolute inset-y-0 left-0 w-1 ${colors.bar}`}
+            />
+            <div className="flex items-start gap-2.5">
+                <span
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${colors.icon}`}
+                >
+                    {icon}
+                </span>
+                <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900">
+                        {title}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                        {subtitle}
+                    </p>
+                </div>
             </div>
+            <div className="mt-4">{children}</div>
+        </section>
+    );
+}
+
+/**
+ * Total / Active / Needs Attention / Completed counts plus the target
+ * amount per currency (never added across currencies).
+ */
+function SummaryCards({
+    summary,
+    formatTarget,
+    size,
+    testId,
+}: {
+    summary: PlanGroupSummary;
+    formatTarget: (amount: number, code: string) => string;
+    size: "lg" | "sm" | "xs";
+    testId: string;
+}) {
+    const card =
+        size === "lg"
+            ? "rounded-xl border border-slate-100 bg-white p-5 shadow-sm"
+            : size === "sm"
+              ? "rounded-xl border border-slate-100 bg-white p-4 shadow-sm"
+              : "rounded-lg border border-slate-100 bg-slate-50/60 px-3.5 py-3";
+    const countClass =
+        size === "lg"
+            ? "mt-3 text-3xl font-bold"
+            : size === "sm"
+              ? "mt-2 text-2xl font-bold"
+              : "mt-1 text-xl font-semibold";
+    const titleClass =
+        size === "xs" ? "text-xs text-slate-500" : "text-sm text-slate-500";
+
+    const counts: {
+        key: string;
+        title: string;
+        value: number;
+        emphasis?: boolean;
+    }[] = [
+        { key: "total", title: "Total Plans", value: summary.total },
+        { key: "active", title: "Active Plans", value: summary.active },
+        {
+            key: "attention",
+            title: "Needs Attention",
+            value: summary.needsAttention,
+            emphasis: summary.needsAttention > 0,
+        },
+        {
+            key: "completed",
+            title: "Completed Plans",
+            value: summary.completed,
+        },
+    ];
+
+    return (
+        <div
+            data-testid={`summary-${testId}`}
+            className={`mt-4 grid grid-cols-2 gap-3 md:grid-cols-3 ${
+                size === "lg" ? "xl:grid-cols-5 xl:gap-4" : "xl:grid-cols-5"
+            }`}
+        >
+            {counts.map(item => (
+                <div
+                    key={item.key}
+                    className={card}
+                    data-summary={item.key}
+                >
+                    <div className={titleClass}>{item.title}</div>
+                    <div
+                        className={`${countClass} ${
+                            item.emphasis
+                                ? "text-amber-600"
+                                : "text-slate-900"
+                        }`}
+                    >
+                        {item.value}
+                    </div>
+                </div>
+            ))}
 
             <div
-                className={`mt-3 text-3xl font-bold ${
-                    emphasis
-                        ? "text-amber-600"
-                        : "text-slate-900"
-                }`}
+                className={`${card} col-span-2 md:col-span-2 xl:col-span-1`}
+                data-summary="target"
             >
-                {count}
-            </div>
-
-            <div className="mt-1 text-sm font-normal text-slate-400">
-                {amount}
+                <div className={titleClass}>
+                    {size === "lg"
+                        ? "Total Target Amount"
+                        : "Target Amount"}
+                </div>
+                {summary.targetsByCurrency.length === 0 ? (
+                    <div className={`${countClass} text-slate-300`}>
+                        —
+                    </div>
+                ) : (
+                    <ul
+                        className={
+                            size === "lg" ? "mt-3 space-y-1" : "mt-2 space-y-0.5"
+                        }
+                    >
+                        {summary.targetsByCurrency.map(total => (
+                            <li
+                                key={total.currencyId}
+                                data-currency={total.code}
+                                className="flex items-baseline justify-between gap-3"
+                            >
+                                <span className="text-xs font-medium text-slate-400">
+                                    {total.code}
+                                </span>
+                                <span
+                                    className={`tabular-nums font-semibold text-slate-900 ${
+                                        size === "lg"
+                                            ? "text-lg"
+                                            : "text-sm"
+                                    }`}
+                                >
+                                    {formatTarget(total.amount, total.code)}
+                                </span>
+                            </li>
+                        ))}
+                    </ul>
+                )}
+                {summary.plansWithoutTarget > 0 && (
+                    <div className="mt-1 text-[11px] text-slate-400">
+                        {summary.plansWithoutTarget} without a target
+                    </div>
+                )}
             </div>
         </div>
     );
 }
-

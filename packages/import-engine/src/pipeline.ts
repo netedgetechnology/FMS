@@ -7,6 +7,8 @@ import {
     type PdfParseResult,
 } from "./parser";
 
+import { withStatementCodes } from "./parser/statementCodes";
+
 import {
     extractPdfTransactions,
     rowText,
@@ -146,16 +148,18 @@ export function processExcel(
     sheetName?: string,
     importType: CsvImportType = "BANK_CSV",
     password?: string,
+    // 1-based worksheet row the user chose as the transaction header;
+    // omitted = detect it (see parseExcel).
+    headerRowNumber?: number,
 ): ExcelProcessingResult {
-    const selectedSheet =
-        sheetName ??
-        getFirstExcelSheetName(content, password);
-
+    // Without a requested sheet, parseExcel picks the sheet holding the
+    // strongest transaction table - not necessarily the first one.
     const document = parseExcel(
         content,
         {
-            sheetName: selectedSheet,
+            sheetName,
             password,
+            headerRowNumber,
         },
     );
 
@@ -167,7 +171,10 @@ export function processExcel(
 
     return {
         ...result,
-        sheetName: selectedSheet,
+        sheetName:
+            document.tableDetection?.sheetName ??
+            sheetName ??
+            getFirstExcelSheetName(content, password),
     };
 }
 
@@ -284,12 +291,18 @@ export function processDocumentWithMapping(
     mapping: CsvColumnMapping,
     importType: CsvImportType = "BANK_CSV",
 ): CsvProcessingResult {
+    // Each row's printed statement code (and whether the statement's
+    // own legend makes it a memo line) rides along on its candidate -
+    // see parser/statementCodes.ts. Never changes amount or direction.
     const candidates =
-        normalizeCsvRows(
-            document.rows,
-            mapping,
-            document.headers,
-            importType,
+        withStatementCodes(
+            document,
+            normalizeCsvRows(
+                document.rows,
+                mapping,
+                document.headers,
+                importType,
+            ),
         );
 
     const validation =

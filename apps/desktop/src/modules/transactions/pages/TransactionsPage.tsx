@@ -21,7 +21,9 @@ import {
     PopoverTrigger,
 } from "@/components/ui/popover";
 
+import { ACCOUNT_TYPE_OPTIONS } from "@/modules/accounts/constants";
 import { useAccounts } from "@/modules/accounts/hooks";
+import type { Account } from "@/modules/accounts/types";
 import { useCategories } from "@/modules/categories/hooks";
 import { LinkTransactionToEmiDialog } from "@/modules/loans/components/LinkTransactionToEmiDialog";
 import { LinkedEmiPaymentDialog } from "@/modules/loans/components/LinkedEmiPaymentDialog";
@@ -43,6 +45,12 @@ import {
 import { useTransactions } from "../hooks";
 import { applySavedTransactions } from "../hooks/useTransactions";
 import { TransactionService } from "../services";
+import {
+    EMPTY_ACCOUNT_TRANSACTION_LINKS,
+    loadAccountTransactionLinks,
+    resolveAccountTransactionIds,
+    type AccountTransactionLinks,
+} from "../services/accountTransactionAssociation";
 import type { Transaction } from "../types";
 import { matchesAmount, parseAmountQuery } from "../search/amountSearch";
 
@@ -130,6 +138,75 @@ export function computeAvailableMappingNames(
     );
 }
 
+export const ALL_ACCOUNTS = "All";
+
+export interface AccountFilterOption {
+    id: string;
+    label: string;
+}
+
+function accountTypeLabel(type: Account["type"]): string {
+    return (
+        ACCOUNT_TYPE_OPTIONS.find(option => option.value === type)?.label ??
+        String(type)
+            .toLowerCase()
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, letter => letter.toUpperCase())
+    );
+}
+
+function maskedAccountTail(account: Pick<Account, "accountNumber">): string {
+    const tail = account.accountNumber?.replace(/\s/g, "").slice(-4);
+
+    return tail ? `••${tail}` : "";
+}
+
+const normalizedName = (name: string) => name.trim().toLowerCase();
+
+// The Account filter's options: every account useAccounts() already
+// loaded (the repository returns only non-deleted accounts, sorted by
+// name). A name shared by more than one account is disambiguated with
+// the institution (or, without one, the account type); if that still
+// collides, the masked account-number tail is added too.
+export function computeAccountFilterOptions(
+    accounts: readonly Pick<
+        Account,
+        "id" | "name" | "type" | "institutionName" | "accountNumber"
+    >[]
+): AccountFilterOption[] {
+    const countBy = (keys: string[]) =>
+        keys.reduce(
+            (counts, key) => counts.set(key, (counts.get(key) ?? 0) + 1),
+            new Map<string, number>()
+        );
+
+    const nameCounts = countBy(accounts.map(account => normalizedName(account.name)));
+
+    const withDetail = accounts.map(account => {
+        if ((nameCounts.get(normalizedName(account.name)) ?? 0) < 2) {
+            return { account, label: account.name.trim() };
+        }
+
+        const detail = account.institutionName || accountTypeLabel(account.type);
+
+        return { account, label: `${account.name.trim()} — ${detail}` };
+    });
+
+    const labelCounts = countBy(withDetail.map(item => normalizedName(item.label)));
+
+    return withDetail.map(({ account, label }) => {
+        const tail = maskedAccountTail(account);
+
+        return {
+            id: account.id,
+            label:
+                (labelCounts.get(normalizedName(label)) ?? 0) > 1 && tail
+                    ? `${label} ${tail}`
+                    : label,
+        };
+    });
+}
+
 export interface DateRangeFilter {
     start: string;
     end: string;
@@ -139,13 +216,26 @@ export interface TransactionListFilter {
     search: string;
     mappingName: string;
     dateRange?: DateRangeFilter | null;
+    // An account id, or ALL_ACCOUNTS / undefined for no restriction.
+    accountId?: string;
+    // Every transaction associated with the selected account, resolved by
+    // resolveAccountTransactionIds (services/accountTransactionAssociation)
+    // for the account's type. Without it, only the transaction's own
+    // accountId matches. Ignored when no account is selected.
+    accountTransactionIds?: ReadonlySet<string>;
 }
 
-// Combines the Mapping Name filter, the applied date range, and the
-// existing free-text search - all three apply together (AND). "All"
-// applies no mapping restriction (see ALL_MAPPING_NAMES), and no applied
-// date range (null/undefined) applies no date restriction at all -
-// matching the pre-existing, unfiltered behavior.
+// Combines the Account filter, the Mapping Name filter, the applied date
+// range, and the existing free-text search - all apply together (AND).
+// "All" applies no account/mapping restriction (see ALL_ACCOUNTS,
+// ALL_MAPPING_NAMES), and no applied date range (null/undefined) applies
+// no date restriction at all - matching the pre-existing, unfiltered
+// behavior. A transaction is posted on exactly one account (its
+// `accountId`); each side of a transfer is its own row on its own
+// account, so an account shows only its own side - never both, never none.
+// Other account types are also associated through other relationships
+// (a card's Card Reference payments, a loan's linked transactions) - see
+// filter.accountTransactionIds. Each row is still listed once, as stored.
 export function filterTransactionsForList(
     transactions: Transaction[],
     filter: TransactionListFilter,
@@ -156,8 +246,21 @@ export function filterTransactionsForList(
     // A query that reads as an amount ("10,004", "₹10,004.00") also
     // matches transactions of exactly that amount - see amountSearch.ts.
     const amountQuery = parseAmountQuery(filter.search);
+    const accountFilter =
+        filter.accountId && filter.accountId !== ALL_ACCOUNTS
+            ? filter.accountId
+            : null;
 
     return transactions.filter(transaction => {
+        if (
+            accountFilter &&
+            !(filter.accountTransactionIds
+                ? filter.accountTransactionIds.has(transaction.id)
+                : transaction.accountId === accountFilter)
+        ) {
+            return false;
+        }
+
         if (
             filter.mappingName !== ALL_MAPPING_NAMES &&
             transaction.sourceStatement !== filter.mappingName
@@ -333,6 +436,35 @@ export function withoutIds(
     return next;
 }
 
+/**
+ * The Total Debit / Total Credit / Balance boxes appear once the list is
+ * narrowed to a date range or to one account - both are when the
+ * filtered totals mean something on their own.
+ */
+export function showsFilteredTotals(
+    dateRange: DateRangeFilter | null | undefined,
+    accountId: string
+): boolean {
+    return Boolean(dateRange) || accountId !== ALL_ACCOUNTS;
+}
+
+/** The message shown when the filters leave no transactions. */
+export function noMatchesMessage(
+    accountId: string,
+    accountLabel: string | undefined,
+    otherFiltersActive: boolean
+): string {
+    if (accountId === ALL_ACCOUNTS) {
+        return "No transactions match your search.";
+    }
+
+    const account = accountLabel ?? "this account";
+
+    return otherFiltersActive
+        ? `No transactions in ${account} match your search and filters.`
+        : `No transactions in ${account} yet.`;
+}
+
 export default function TransactionsPage() {
     const formatAmount = useMoneyFormatter();
     const {
@@ -364,6 +496,9 @@ export default function TransactionsPage() {
 
     const [mappingNameFilter, setMappingNameFilter] =
         useState<string>(ALL_MAPPING_NAMES);
+
+    const [accountFilter, setAccountFilter] =
+        useState<string>(ALL_ACCOUNTS);
 
     // The committed/applied date range filter (null = no range applied,
     // i.e. existing unfiltered-by-date behavior). draftStartDate/
@@ -475,6 +610,29 @@ export default function TransactionsPage() {
         };
     }, [transactions]);
 
+    // Table-backed account <-> transaction links (e.g. a loan's linked
+    // transactions) for the Account filter. Re-read with the list.
+    const [accountTransactionLinks, setAccountTransactionLinks] =
+        useState<AccountTransactionLinks>(EMPTY_ACCOUNT_TRANSACTION_LINKS);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        loadAccountTransactionLinks()
+            .then(links => {
+                if (!cancelled) {
+                    setAccountTransactionLinks(links);
+                }
+            })
+            .catch(loadError => {
+                console.error("Failed to load account transaction links:", loadError);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [transactions]);
+
     const handleLinkToLoan = (transaction: Transaction) => {
         if (canOpenLoanLinkDialog(transaction, loanLinkedIds)) {
             setLinkingTransaction(transaction);
@@ -543,6 +701,41 @@ export default function TransactionsPage() {
         }
     }, [availableMappingNames, mappingNameFilter]);
 
+    const accountFilterOptions = useMemo(
+        () => computeAccountFilterOptions(accounts),
+        [accounts]
+    );
+
+    // A selected account that is deleted while this page is open falls
+    // back to "All Accounts" (only once accounts have loaded, so the
+    // initial empty list never clears a selection).
+    useEffect(() => {
+        if (
+            accountFilter !== ALL_ACCOUNTS &&
+            accounts.length > 0 &&
+            !accountFilterOptions.some(option => option.id === accountFilter)
+        ) {
+            setAccountFilter(ALL_ACCOUNTS);
+        }
+    }, [accounts, accountFilterOptions, accountFilter]);
+
+    // Every transaction associated with the selected account, through the
+    // relationships of its account type - resolved once per selection.
+    const accountTransactionIds = useMemo(() => {
+        const account =
+            accountFilter === ALL_ACCOUNTS
+                ? undefined
+                : accounts.find(item => item.id === accountFilter);
+
+        return account
+            ? resolveAccountTransactionIds(
+                  account,
+                  transactions,
+                  accountTransactionLinks
+              )
+            : undefined;
+    }, [accountFilter, accounts, transactions, accountTransactionLinks]);
+
     const filteredTransactions = useMemo(
         () =>
             filterTransactionsForList(
@@ -551,6 +744,8 @@ export default function TransactionsPage() {
                     search,
                     mappingName: mappingNameFilter,
                     dateRange: appliedDateRange,
+                    accountId: accountFilter,
+                    accountTransactionIds,
                 },
                 accountMap,
                 categoryMap
@@ -560,6 +755,8 @@ export default function TransactionsPage() {
             search,
             mappingNameFilter,
             appliedDateRange,
+            accountFilter,
+            accountTransactionIds,
             accountMap,
             categoryMap,
         ]
@@ -568,7 +765,7 @@ export default function TransactionsPage() {
     // Any change to search/filters invalidates the current page position.
     useEffect(() => {
         setCurrentPage(1);
-    }, [search, rowsPerPage, mappingNameFilter, appliedDateRange]);
+    }, [search, rowsPerPage, mappingNameFilter, appliedDateRange, accountFilter]);
 
     const totalCount = filteredTransactions.length;
 
@@ -944,7 +1141,15 @@ export default function TransactionsPage() {
                         filteredTransactions.length === 0 && (
                             <div className="flex min-h-[180px] items-center justify-center">
                                 <p className="text-sm text-slate-400">
-                                    No transactions match your search.
+                                    {noMatchesMessage(
+                                        accountFilter,
+                                        accountFilterOptions.find(
+                                            option => option.id === accountFilter
+                                        )?.label,
+                                        Boolean(search.trim()) ||
+                                            mappingNameFilter !== ALL_MAPPING_NAMES ||
+                                            appliedDateRange !== null
+                                    )}
                                 </p>
                             </div>
                         )}
@@ -1023,7 +1228,7 @@ export default function TransactionsPage() {
                                     </button>
                                 )}
 
-                                {appliedDateRange && (
+                                {showsFilteredTotals(appliedDateRange, accountFilter) && (
                                     <>
                                         <div className="flex flex-col justify-center gap-1 rounded-xl border border-slate-100 bg-white px-4 py-2">
                                             <span className="text-[11px] font-medium text-slate-500">
@@ -1193,6 +1398,31 @@ export default function TransactionsPage() {
                                         {availableMappingNames.map(name => (
                                             <option key={name} value={name}>
                                                 {name}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+
+                                <label className="flex h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 text-xs font-medium text-slate-600 shadow-sm">
+                                    Account
+
+                                    <select
+                                        value={accountFilter}
+                                        onChange={event =>
+                                            setAccountFilter(
+                                                event.target.value
+                                            )
+                                        }
+                                        aria-label="Filter transactions by Account"
+                                        className="h-full max-w-[240px] truncate rounded-lg border-none bg-transparent text-sm font-medium text-slate-800 outline-none"
+                                    >
+                                        <option value={ALL_ACCOUNTS}>
+                                            All Accounts
+                                        </option>
+
+                                        {accountFilterOptions.map(option => (
+                                            <option key={option.id} value={option.id}>
+                                                {option.label}
                                             </option>
                                         ))}
                                     </select>

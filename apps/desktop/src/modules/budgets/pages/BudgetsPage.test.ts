@@ -506,13 +506,14 @@ describe("BudgetsPage - soft-deleted budgets never reach the page", () => {
                 is_active INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                deleted_at TEXT
+                deleted_at TEXT,
+                include_child_categories INTEGER NOT NULL DEFAULT 0
             );
         `);
 
         const insert = db.prepare(`
             INSERT INTO budgets VALUES
-            (?, ?, ?, NULL, ?, ?, ?, ?, 'currency-inr', 80, 1, 'x', 'x', ?)
+            (?, ?, ?, NULL, ?, ?, ?, ?, 'currency-inr', 80, 1, 'x', 'x', ?, 0)
         `);
 
         insert.run("festival", "Festival Shopping", SHOPPING_ID, 50000, "CUSTOM", "2026-10-01", "2026-10-31", null);

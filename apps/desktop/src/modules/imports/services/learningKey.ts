@@ -34,6 +34,9 @@ import {
 // "income" = Credit, "expense" = Debit. A "transfer" row or a row whose
 // direction couldn't be determined only matches rows of that same kind -
 // it is never merged into Credit or Debit.
+//
+// Exception: a statement memo line is keyed by its statement code
+// instead ("MEMO:<code>|<pattern>") - see learningKeyForCandidate.
 // ---------------------------------------------------------------------
 
 export type LearningDirection =
@@ -299,11 +302,38 @@ export async function learnRuleFromCorrection(
     return true;
 }
 
+// The fields a learning key is built from. `statementCode` is optional so
+// callers with no statement (Transactions -> Edit, loan matching) keep
+// their exact Credit/Debit keys.
+export type LearningKeySource = Pick<
+    NormalizedTransactionCandidate,
+    "description" | "type"
+> & {
+    statementCode?: NormalizedTransactionCandidate["statementCode"];
+};
+
+// The statement code of a memo line (see isMemoLine in
+// @financeos/import-engine), or null for every other row. An uncoded
+// line (printed with no code at all) is keyed "UNCODED" - printed codes
+// are 1-3 letters, so it can never equal a real one.
+function memoCodeFor(candidate: LearningKeySource): string | null {
+    const statementCode = candidate.statementCode;
+
+    if (statementCode?.memo !== true) {
+        return null;
+    }
+
+    if (statementCode.uncoded === true) {
+        return "UNCODED";
+    }
+
+    return statementCode.code.trim()
+        ? statementCode.code.trim().toUpperCase()
+        : null;
+}
+
 export function learningKeyForCandidate(
-    candidate: Pick<
-        NormalizedTransactionCandidate,
-        "description" | "type"
-    >
+    candidate: LearningKeySource
 ): string | null {
     const pattern = extractTransactionPattern(
         candidate.description
@@ -313,5 +343,153 @@ export function learningKeyForCandidate(
         return null;
     }
 
+    // A statement memo line has no direction of its own: it arrives with
+    // none (type null) and only gets the Income/Expense the user picks
+    // after including it. Its key is therefore its statement code, never
+    // its direction - so the key a rule is saved under at import is
+    // exactly the key a fresh preview of the next statement looks up, and
+    // a memo rule can never touch an ordinary Credit/Debit row (whose keys
+    // never start with "MEMO:").
+    const memoCode = memoCodeFor(candidate);
+
+    if (memoCode) {
+        return `MEMO:${memoCode}|${pattern}`;
+    }
+
     return `${learningDirectionForType(candidate.type)}|${pattern}`;
+}
+
+// ---------------------------------------------------------------------
+// Memo-line learning (see learningKeyForCandidate).
+//
+// A memo rule (key "MEMO:<code>|<pattern>") holds Payee / Payment Type /
+// Notes / Category like any rule. The Income/Expense the user chose for
+// an included memo line is stored beside it, in the same table and
+// without a schema change, under its own key:
+//
+//     "MEMO-DIRECTION:<code>|<pattern>"  counterparty = "income"|"expense"
+//
+// No row key ever starts with "MEMO-DIRECTION:", so enrichment can never
+// apply it as a rule. The learned direction is only ever offered once the
+// user has explicitly included the memo line (see importMemoLines.ts);
+// learning never includes a memo line by itself.
+//
+// Rules learned before memo keys existed were saved under the direction
+// the user picked ("DEBIT|<pattern>" / "CREDIT|<pattern>"). A memo line
+// with no memo rule falls back to such a rule only when exactly ONE of
+// the two exists - both existing is ambiguous, and nothing is applied.
+// ---------------------------------------------------------------------
+
+export type MemoDirection = "income" | "expense";
+
+export function isMemoDirection(value: unknown): value is MemoDirection {
+    return value === "income" || value === "expense";
+}
+
+export function memoDirectionKeyFor(
+    candidate: LearningKeySource
+): string | null {
+    const key = learningKeyForCandidate(candidate);
+
+    return key?.startsWith("MEMO:")
+        ? `MEMO-DIRECTION:${key.slice("MEMO:".length)}`
+        : null;
+}
+
+export interface ResolvedMemoRule<Rule> {
+    rule: Rule | null;
+    direction: MemoDirection | null;
+    source: "memo" | "legacy" | null;
+}
+
+// The learned rule (and Income/Expense) for a memo line. Null for any row
+// that is not a memo line - those keep their ordinary single-key lookup.
+export async function resolveMemoLineRule<
+    Rule extends { counterparty: string },
+>(
+    store: {
+        findByAccountAndPattern(
+            accountId: string,
+            pattern: string
+        ): Promise<Rule | null>;
+    },
+    accountId: string,
+    candidate: LearningKeySource
+): Promise<ResolvedMemoRule<Rule> | null> {
+    const key = learningKeyForCandidate(candidate);
+    const directionKey = memoDirectionKeyFor(candidate);
+
+    if (!key || !directionKey) {
+        return null;
+    }
+
+    const pattern = key.slice(key.indexOf("|") + 1);
+
+    const [memoRule, directionRow] = await Promise.all([
+        store.findByAccountAndPattern(accountId, key),
+        store.findByAccountAndPattern(accountId, directionKey),
+    ]);
+
+    const storedDirection = isMemoDirection(directionRow?.counterparty)
+        ? directionRow.counterparty
+        : null;
+
+    if (memoRule) {
+        return { rule: memoRule, direction: storedDirection, source: "memo" };
+    }
+
+    const [debitRule, creditRule] = await Promise.all([
+        store.findByAccountAndPattern(accountId, `DEBIT|${pattern}`),
+        store.findByAccountAndPattern(accountId, `CREDIT|${pattern}`),
+    ]);
+
+    if (debitRule && !creditRule) {
+        return {
+            rule: debitRule,
+            direction: storedDirection ?? "expense",
+            source: "legacy",
+        };
+    }
+
+    if (creditRule && !debitRule) {
+        return {
+            rule: creditRule,
+            direction: storedDirection ?? "income",
+            source: "legacy",
+        };
+    }
+
+    // No rule, or an ambiguous pair: apply nothing learned. A direction
+    // stored on its own still belongs to this exact memo key.
+    return {
+        rule: null,
+        direction: debitRule && creditRule ? null : storedDirection,
+        source: null,
+    };
+}
+
+// Records the Income/Expense chosen for an included memo line, only when
+// it differs from what is already learned for it (a genuine correction -
+// re-importing with the learned direction writes nothing). Returns
+// whether anything was written.
+export async function learnMemoLineDirection(
+    store: LearnedRuleStore,
+    accountId: string,
+    candidate: LearningKeySource
+): Promise<boolean> {
+    const directionKey = memoDirectionKeyFor(candidate);
+
+    if (!directionKey || !isMemoDirection(candidate.type)) {
+        return false;
+    }
+
+    const learned = await resolveMemoLineRule(store, accountId, candidate);
+
+    if (learned?.direction === candidate.type) {
+        return false;
+    }
+
+    await store.upsert(accountId, directionKey, candidate.type, null, null, null);
+
+    return true;
 }

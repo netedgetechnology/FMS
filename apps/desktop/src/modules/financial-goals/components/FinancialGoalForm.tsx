@@ -1,8 +1,19 @@
-﻿import { useEffect, useMemo } from "react";
+﻿import { useEffect, useMemo, useRef, useState } from "react";
+import {
+    Check,
+    CreditCard,
+    HandCoins,
+    Landmark,
+    PencilLine,
+    Tags,
+    TrendingUp,
+    type LucideIcon,
+} from "lucide-react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 
 import {
+    financialGoalEditSchema,
     financialGoalSchema,
     type FinancialGoalFormValues,
 } from "../validation";
@@ -14,11 +25,35 @@ import {
     isGoalEligibleLoanStatus,
     isGoalEligibleInvestmentStatus,
     roleForGoalMode,
+    currentAmountHelpText,
 } from "../constants";
+
+import { CurrentAmountHelp } from "./CurrentAmountHelp";
+
+import {
+    INITIAL_LOAN_TARGET_DATE_TRACKING,
+    applyCalculatedTargetDate,
+    calculateLoanPayoffTargetDate,
+    formatLoanPayoffDate,
+    shouldOfferCalculatedDate,
+    targetDateAfterLoanSelectionChange,
+    type LoanTargetDateTracking,
+} from "../services/loanPayoffTargetDate";
+import {
+    INITIAL_LOAN_TARGET_AMOUNT_TRACKING,
+    LOAN_PRINCIPAL_PROBLEM_TEXT,
+    applyCalculatedTargetAmount,
+    calculateLoanPayoffTargetAmount,
+    isAutoTargetAmount,
+    shouldOfferCalculatedAmount,
+    targetAmountAfterLoanSelectionChange,
+    type LoanTargetAmountTracking,
+} from "../services/loanPayoffTargetAmount";
 
 import type {
     CreateFinancialGoalRequest,
     FinancialGoal,
+    FinancialGoalMode,
     UpdateFinancialGoalRequest,
 } from "../types";
 
@@ -28,6 +63,7 @@ import { useCategories } from "@/modules/categories/hooks";
 import { useLoans } from "@/modules/loans/hooks";
 import { useInvestments } from "@/modules/investments/hooks";
 import { useDisplaySettings } from "@/core/formatting/useDisplaySettings";
+import { useMoneyFormatter } from "@/core/formatting";
 import type { Currency } from "@/modules/currencies/types";
 
 // Resolves the application's configured default currency (Settings >
@@ -46,6 +82,52 @@ export function resolveDefaultCurrencyId(
         )?.id ?? ""
     );
 }
+
+// Goal Mode selector cards (presentation only). Values are the existing
+// FinancialGoalMode identifiers; order matches the original button row.
+export const GOAL_MODE_OPTIONS: ReadonlyArray<{
+    value: FinancialGoalMode;
+    label: string;
+    description: string;
+    icon: LucideIcon;
+}> = [
+    {
+        value: "MANUAL",
+        label: "Manual Entry",
+        description: "Update your progress yourself.",
+        icon: PencilLine,
+    },
+    {
+        value: "ACCOUNT_LINKED",
+        label: "Account-linked",
+        description: "Track balances from selected accounts.",
+        icon: Landmark,
+    },
+    {
+        value: "DEBT_PAYOFF_LINKED",
+        label: "Debt Payoff",
+        description: "Track reduction of outstanding debt.",
+        icon: CreditCard,
+    },
+    {
+        value: "CATEGORY_CONTRIBUTION_LINKED",
+        label: "Category-linked",
+        description: "Track transactions in selected categories.",
+        icon: Tags,
+    },
+    {
+        value: "LOAN_PAYOFF_LINKED",
+        label: "Loan Payoff",
+        description: "Track outstanding loan principal.",
+        icon: HandCoins,
+    },
+    {
+        value: "INVESTMENT_LINKED",
+        label: "Investment-linked",
+        description: "Track the value of investments.",
+        icon: TrendingUp,
+    },
+];
 
 interface FinancialGoalFormProps {
     initialGoal?: FinancialGoal | null;
@@ -133,10 +215,18 @@ export function FinancialGoalForm({
         handleSubmit,
         watch,
         setValue,
+        getValues,
         reset,
-        formState: { errors },
+        formState: { errors, submitCount },
     } = useForm<FinancialGoalFormValues>({
-        resolver: zodResolver(financialGoalSchema),
+        // Edit never loads or changes a goal's links (they are managed by
+        // the Manage ... dialogs), so it validates without the Add form's
+        // "select at least one linked item" rules.
+        resolver: zodResolver(
+            isEdit
+                ? financialGoalEditSchema
+                : financialGoalSchema
+        ),
         defaultValues,
     });
 
@@ -169,6 +259,13 @@ export function FinancialGoalForm({
         selectedCategoryDefinition?.subcategories ?? [];
 
     const linkedRole = roleForGoalMode(goalMode);
+
+    // "Current Amount" help - follows the selected Goal Mode and (for a
+    // Manual goal) Category; see constants/goalCurrentAmountHelp.ts.
+    const currentAmountHelp = currentAmountHelpText(
+        goalMode,
+        selectedCategory
+    );
 
     const eligibleAccounts = useMemo(
         () =>
@@ -213,6 +310,56 @@ export function FinancialGoalForm({
                   )
                 : [],
         [loans, isLoanMode, selectedCurrencyId]
+    );
+
+    // Loan Payoff only: Target Date follows the selected loans' latest
+    // maturity date (see services/loanPayoffTargetDate.ts) until the
+    // user edits the field themselves.
+    const [targetDateTracking, setTargetDateTracking] =
+        useState<LoanTargetDateTracking>(
+            INITIAL_LOAN_TARGET_DATE_TRACKING
+        );
+    const targetDateValue = watch("targetDate") ?? "";
+    const loanSelectionKey = selectedLoanIds.join("|");
+    const previousLoanSelectionKey = useRef(loanSelectionKey);
+
+    const loanPayoffDate = useMemo(
+        () =>
+            isLoanMode
+                ? calculateLoanPayoffTargetDate(
+                      selectedLoanIds,
+                      loans
+                  )
+                : ({ status: "NONE" } as const),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [isLoanMode, loanSelectionKey, loans]
+    );
+
+    // Loan Payoff only: Target Amount follows the selected loans' total
+    // original principal (services/loanPayoffTargetAmount.ts), with its
+    // own override state - editing the date never freezes the amount,
+    // and vice versa.
+    const [targetAmountTracking, setTargetAmountTracking] =
+        useState<LoanTargetAmountTracking>(
+            INITIAL_LOAN_TARGET_AMOUNT_TRACKING
+        );
+    const targetAmountValue = Number(watch("targetAmount"));
+    const formatMoney = useMoneyFormatter();
+    const selectedCurrencyCode =
+        currencies.find(
+            (currency) => currency.id === selectedCurrencyId
+        )?.code ?? defaultCurrency;
+
+    const loanPayoffAmount = useMemo(
+        () =>
+            isLoanMode
+                ? calculateLoanPayoffTargetAmount(
+                      selectedLoanIds,
+                      loans
+                  )
+                : ({ status: "NONE" } as const),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [isLoanMode, loanSelectionKey, loans]
     );
 
     const eligibleInvestments = useMemo(
@@ -349,9 +496,98 @@ export function FinancialGoalForm({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [eligibleInvestments]);
 
+    // Recalculate only when the loan selection actually changes - never
+    // on opening the form, so an Edit form keeps its saved Target Date.
+    useEffect(() => {
+        if (
+            previousLoanSelectionKey.current ===
+            loanSelectionKey
+        ) {
+            return;
+        }
+        previousLoanSelectionKey.current = loanSelectionKey;
+
+        const next = targetDateAfterLoanSelectionChange(
+            getValues("targetDate") ?? "",
+            targetDateTracking,
+            calculateLoanPayoffTargetDate(
+                selectedLoanIds,
+                loans
+            )
+        );
+
+        if (next.value !== (getValues("targetDate") ?? "")) {
+            setValue("targetDate", next.value, {
+                shouldValidate: true,
+                shouldDirty: true,
+            });
+        }
+        setTargetDateTracking(next.tracking);
+
+        const currentAmount = Number(
+            getValues("targetAmount")
+        );
+        const nextAmount = targetAmountAfterLoanSelectionChange(
+            currentAmount,
+            targetAmountTracking,
+            calculateLoanPayoffTargetAmount(
+                selectedLoanIds,
+                loans
+            )
+        );
+
+        if (!Object.is(nextAmount.value, currentAmount)) {
+            setValue("targetAmount", nextAmount.value, {
+                // Resetting to the empty 0 is not an error until submit.
+                shouldValidate:
+                    nextAmount.tracking.lastAuto !== null,
+                shouldDirty: true,
+            });
+        }
+        setTargetAmountTracking(nextAmount.tracking);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [loanSelectionKey]);
+
     useEffect(() => {
         reset(defaultValues);
+        previousLoanSelectionKey.current = (
+            defaultValues.loanIds ?? []
+        ).join("|");
+        setTargetDateTracking(
+            INITIAL_LOAN_TARGET_DATE_TRACKING
+        );
+        setTargetAmountTracking(
+            INITIAL_LOAN_TARGET_AMOUNT_TRACKING
+        );
     }, [defaultValues, reset]);
+
+    function handleUseCalculatedAmount() {
+        if (loanPayoffAmount.status !== "OK") {
+            return;
+        }
+        const next = applyCalculatedTargetAmount(
+            loanPayoffAmount.amount
+        );
+        setValue("targetAmount", next.value, {
+            shouldValidate: true,
+            shouldDirty: true,
+        });
+        setTargetAmountTracking(next.tracking);
+    }
+
+    function handleUseCalculatedDate() {
+        if (loanPayoffDate.status !== "OK") {
+            return;
+        }
+        const next = applyCalculatedTargetDate(
+            loanPayoffDate.date
+        );
+        setValue("targetDate", next.value, {
+            shouldValidate: true,
+            shouldDirty: true,
+        });
+        setTargetDateTracking(next.tracking);
+    }
 
     function toggleAccount(accountId: string) {
         const next = selectedAccountIds.includes(
@@ -410,6 +646,16 @@ export function FinancialGoalForm({
         });
     }
 
+    // Every validation message, shown beside the buttons after a failed
+    // submit, so a save is never blocked without a visible reason.
+    const invalidMessages = Object.values(errors)
+        .map((error) => error?.message)
+        .filter(
+            (message): message is string =>
+                typeof message === "string" &&
+                message.length > 0
+        );
+
     const submit = async (
         values: FinancialGoalFormValues
     ) => {
@@ -424,11 +670,21 @@ export function FinancialGoalForm({
             values.goalMode === "INVESTMENT_LINKED";
 
         if (initialGoal) {
+            // Only the goal's own fields: the link selections are never
+            // part of an update, so existing links are left exactly as
+            // they are.
             await onSubmit({
                 id: initialGoal.id,
-                ...values,
+                name: values.name,
                 goalType: values.goalSubcategory,
+                goalCategory: values.goalCategory,
+                goalSubcategory: values.goalSubcategory,
+                targetAmount: values.targetAmount,
+                currentAmount: values.currentAmount,
+                currencyId: values.currencyId,
                 targetDate: values.targetDate || null,
+                priority: values.priority,
+                status: values.status,
                 notes: values.notes?.trim() || undefined,
             });
             return;
@@ -484,113 +740,81 @@ export function FinancialGoalForm({
                         Goal Mode
                     </label>
 
-                    <div className="flex gap-2">
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode === "MANUAL"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="MANUAL"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Manual entry
-                        </label>
+                    <div
+                        role="radiogroup"
+                        aria-label="Goal Mode"
+                        className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+                    >
+                        {GOAL_MODE_OPTIONS.map((option) => {
+                            const selected =
+                                goalMode === option.value;
+                            const Icon = option.icon;
 
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode ===
-                                "ACCOUNT_LINKED"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="ACCOUNT_LINKED"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Account-linked
-                        </label>
+                            return (
+                                <label
+                                    key={option.value}
+                                    className={`group relative flex h-full items-start gap-3 rounded-xl border p-3.5 transition-colors duration-150 has-[input:focus-visible]:ring-2 has-[input:focus-visible]:ring-blue-200 has-[input:focus-visible]:ring-offset-1 ${
+                                        selected
+                                            ? "border-blue-500 bg-blue-50/70"
+                                            : "border-slate-200 bg-white"
+                                    } ${
+                                        isEdit
+                                            ? `cursor-not-allowed ${selected ? "" : "opacity-50"}`
+                                            : selected
+                                              ? "cursor-pointer"
+                                              : "cursor-pointer hover:border-slate-300 hover:bg-slate-50"
+                                    }`}
+                                >
+                                    <input
+                                        type="radio"
+                                        value={option.value}
+                                        disabled={isEdit}
+                                        {...register("goalMode")}
+                                        className="sr-only"
+                                    />
 
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode ===
-                                "DEBT_PAYOFF_LINKED"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="DEBT_PAYOFF_LINKED"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Debt payoff
-                        </label>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors duration-150 ${
+                                            selected
+                                                ? "bg-blue-100 text-blue-600"
+                                                : "bg-slate-100 text-slate-500"
+                                        }`}
+                                    >
+                                        <Icon className="h-[18px] w-[18px]" />
+                                    </span>
 
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode ===
-                                "CATEGORY_CONTRIBUTION_LINKED"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="CATEGORY_CONTRIBUTION_LINKED"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Category-linked
-                        </label>
+                                    <span className="min-w-0 flex-1 pr-6">
+                                        <span
+                                            className={`block text-sm font-semibold ${
+                                                selected
+                                                    ? "text-blue-700"
+                                                    : "text-slate-800"
+                                            }`}
+                                        >
+                                            {option.label}
+                                        </span>
+                                        <span className="mt-0.5 block text-xs leading-snug text-slate-500">
+                                            {option.description}
+                                        </span>
+                                    </span>
 
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode ===
-                                "LOAN_PAYOFF_LINKED"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="LOAN_PAYOFF_LINKED"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Loan payoff
-                        </label>
-
-                        <label
-                            className={`flex flex-1 cursor-pointer items-center gap-2 rounded-xl border px-4 py-3 text-sm transition ${
-                                goalMode ===
-                                "INVESTMENT_LINKED"
-                                    ? "border-blue-500 bg-blue-50 text-blue-700"
-                                    : "border-slate-200 text-slate-600"
-                            } ${isEdit ? "cursor-not-allowed opacity-60" : ""}`}
-                        >
-                            <input
-                                type="radio"
-                                value="INVESTMENT_LINKED"
-                                disabled={isEdit}
-                                {...register("goalMode")}
-                                className="sr-only"
-                            />
-                            Investment-linked
-                        </label>
+                                    <span
+                                        aria-hidden="true"
+                                        className={`absolute right-3 top-3 flex h-5 w-5 items-center justify-center rounded-full border transition-colors duration-150 ${
+                                            selected
+                                                ? "border-blue-500 bg-blue-500 text-white"
+                                                : "border-slate-300 bg-white text-transparent"
+                                        }`}
+                                    >
+                                        <Check
+                                            className="h-3 w-3"
+                                            strokeWidth={3}
+                                        />
+                                    </span>
+                                </label>
+                            );
+                        })}
                     </div>
 
                     <p className="mt-1.5 text-xs text-slate-400">
@@ -713,6 +937,13 @@ export function FinancialGoalForm({
                         step="0.01"
                         {...register("targetAmount", {
                             valueAsNumber: true,
+                            // Any user edit (incl. clearing) makes the
+                            // amount manual; the date keeps its own state.
+                            onChange: () =>
+                                setTargetAmountTracking({
+                                    manual: true,
+                                    lastAuto: null,
+                                }),
                         })}
                         className="h-11 w-full rounded-xl border border-slate-200 px-4 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
                     />
@@ -722,6 +953,71 @@ export function FinancialGoalForm({
                             {errors.targetAmount.message}
                         </p>
                     )}
+
+                    {isLoanMode &&
+                        loanPayoffAmount.status ===
+                            "UNRELIABLE" && (
+                            <p
+                                role="status"
+                                className="mt-1.5 text-xs text-amber-700"
+                            >
+                                Target amount cannot be calculated
+                                because one or more selected loans
+                                do not have a reliable principal
+                                amount:{" "}
+                                {loanPayoffAmount.loans
+                                    .map(
+                                        (loan) =>
+                                            `${loan.name} (${LOAN_PRINCIPAL_PROBLEM_TEXT[loan.problem]})`
+                                    )
+                                    .join(", ")}
+                                .
+                            </p>
+                        )}
+
+                    {isLoanMode &&
+                        loanPayoffAmount.status === "OK" &&
+                        shouldOfferCalculatedAmount(
+                            targetAmountValue,
+                            targetAmountTracking,
+                            loanPayoffAmount
+                        ) && (
+                            <p className="mt-1.5 text-xs text-slate-500">
+                                Calculated loan principal:{" "}
+                                {formatMoney(
+                                    loanPayoffAmount.amount,
+                                    selectedCurrencyCode
+                                )}
+                                {" \u00b7 "}
+                                <button
+                                    type="button"
+                                    onClick={
+                                        handleUseCalculatedAmount
+                                    }
+                                    className="font-medium text-blue-600 hover:text-blue-700 hover:underline focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+                                >
+                                    Use calculated amount
+                                </button>
+                            </p>
+                        )}
+
+                    {isLoanMode &&
+                        loanPayoffAmount.status === "OK" &&
+                        isAutoTargetAmount(
+                            targetAmountValue,
+                            targetAmountTracking,
+                            loanPayoffAmount
+                        ) && (
+                            <p className="mt-1.5 text-xs text-slate-400">
+                                Original principal of the selected
+                                loans (
+                                {formatMoney(
+                                    loanPayoffAmount.amount,
+                                    selectedCurrencyCode
+                                )}
+                                ).
+                            </p>
+                        )}
                 </div>
 
                 {linkedRole ||
@@ -729,9 +1025,15 @@ export function FinancialGoalForm({
                 isLoanMode ||
                 isInvestmentMode ? (
                     <div>
-                        <label className="mb-2 block text-sm font-semibold text-slate-700">
-                            Current Amount
-                        </label>
+                        <div className="mb-2 flex items-center gap-1">
+                            <label className="block text-sm font-semibold text-slate-700">
+                                Current Amount
+                            </label>
+
+                            <CurrentAmountHelp
+                                text={currentAmountHelp}
+                            />
+                        </div>
 
                         <div className="flex h-11 w-full items-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 text-sm text-slate-400">
                             {isCategoryMode
@@ -745,9 +1047,15 @@ export function FinancialGoalForm({
                     </div>
                 ) : (
                     <div>
-                        <label className="mb-2 block text-sm font-semibold text-slate-700">
-                            Current Amount
-                        </label>
+                        <div className="mb-2 flex items-center gap-1">
+                            <label className="block text-sm font-semibold text-slate-700">
+                                Current Amount
+                            </label>
+
+                            <CurrentAmountHelp
+                                text={currentAmountHelp}
+                            />
+                        </div>
 
                         <input
                             type="number"
@@ -774,7 +1082,16 @@ export function FinancialGoalForm({
 
                     <input
                         type="date"
-                        {...register("targetDate")}
+                        {...register("targetDate", {
+                            // Any user edit (typing, picking or clearing)
+                            // makes the date manual: loan selection
+                            // changes then leave it alone.
+                            onChange: () =>
+                                setTargetDateTracking({
+                                    manual: true,
+                                    lastAuto: null,
+                                }),
+                        })}
                         className="h-11 w-full rounded-xl border border-slate-200 px-4 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
                     />
 
@@ -783,6 +1100,62 @@ export function FinancialGoalForm({
                             {errors.targetDate.message}
                         </p>
                     )}
+
+                    {isLoanMode &&
+                        loanPayoffDate.status === "MISSING" && (
+                            <p
+                                role="status"
+                                className="mt-1.5 text-xs text-amber-700"
+                            >
+                                Target date cannot be calculated
+                                because one or more selected loans
+                                do not have a maturity date
+                                {loanPayoffDate.loanNames.length > 0
+                                    ? ` (${loanPayoffDate.loanNames.join(", ")})`
+                                    : ""}
+                                .
+                            </p>
+                        )}
+
+                    {isLoanMode &&
+                        shouldOfferCalculatedDate(
+                            targetDateValue,
+                            targetDateTracking,
+                            loanPayoffDate
+                        ) &&
+                        loanPayoffDate.status === "OK" && (
+                            <p className="mt-1.5 text-xs text-slate-500">
+                                Calculated loan payoff date:{" "}
+                                {formatLoanPayoffDate(
+                                    loanPayoffDate.date
+                                )}
+                                {" \u00b7 "}
+                                <button
+                                    type="button"
+                                    onClick={
+                                        handleUseCalculatedDate
+                                    }
+                                    className="font-medium text-blue-600 hover:text-blue-700 hover:underline focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-200"
+                                >
+                                    Use calculated date
+                                </button>
+                            </p>
+                        )}
+
+                    {isLoanMode &&
+                        loanPayoffDate.status === "OK" &&
+                        !targetDateTracking.manual &&
+                        targetDateValue ===
+                            loanPayoffDate.date && (
+                            <p className="mt-1.5 text-xs text-slate-400">
+                                Latest maturity date of the
+                                selected loans (
+                                {formatLoanPayoffDate(
+                                    loanPayoffDate.date
+                                )}
+                                ).
+                            </p>
+                        )}
                 </div>
 
                 <div>
@@ -1148,6 +1521,17 @@ export function FinancialGoalForm({
                     )}
                 </div>
             </div>
+
+            {submitCount > 0 &&
+                invalidMessages.length > 0 && (
+                    <p
+                        role="alert"
+                        className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
+                    >
+                        Can't save yet:{" "}
+                        {invalidMessages.join(" ")}
+                    </p>
+                )}
 
             <div className="flex justify-end gap-3 border-t border-slate-100 pt-5">
                 <button

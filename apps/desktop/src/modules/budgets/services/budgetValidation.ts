@@ -7,14 +7,25 @@ import type {
     BudgetPeriodType,
 } from "../types";
 
+import {
+    budgetCategoryScopesOverlap,
+    type CategoryParentMap,
+} from "./budgetCategoryScope";
+import { budgetCoverage } from "./budgetRecurrence";
+import { budgetSegments } from "./budgetVersions";
+
 // ---------------------------------------------------------------------
 // Phase 4 - Budget Integrity
 //
 // Pure validation helpers used at the BudgetService boundary:
 //  - field validation (name / amount / period / dates / currency)
 //  - category assignability (valid, active, EXPENSE - or intentional null)
-//  - duplicate detection (same category + currency + entity scope,
-//    applying to a common calendar month, among ACTIVE budgets)
+//  - duplicate detection (overlapping category scope + same currency +
+//    same entity scope, applying to a common calendar month, among
+//    ACTIVE budgets). Phase A3 (D6): a budget that includes its
+//    subcategories overlaps a budget on any of those subcategories, so
+//    a parent-with-children budget and a child budget can never both be
+//    active over the same months (no spend is budgeted twice).
 //
 // No storage, no engine changes. Duplicate detection uses the same
 // [startMonth, endMonth-or-open] model as the Phase 1 applicability rule.
@@ -216,45 +227,115 @@ export interface BudgetConflictIdentity {
     businessEntityId: string | null;
     startDate: string;
     endDate: string | null;
+    /**
+     * Phase A3 (D4): a QUARTERLY / YEARLY budget covers its whole last
+     * period, past its end date, so the overlap test uses the months its
+     * periods cover. Omitted - the raw [startDate, endDate] months.
+     */
+    periodType?: string | null;
+    /**
+     * Phase A3 (D6): the budget also counts its subcategories. Omitted -
+     * false (its own category only).
+     */
+    includeChildCategories?: boolean | null;
+    /**
+     * Phase B1: the candidate's version segments, when its subcategory
+     * setting can differ over time. Each segment is checked with its own
+     * dates and setting. Omitted - the identity itself is one segment.
+     */
+    segments?: readonly BudgetConflictSegment[];
+}
+
+export interface BudgetConflictSegment {
+    startDate: string;
+    endDate: string | null;
+    includeChildCategories: boolean;
+}
+
+/** A budget's conflict segments - one per version segment (Phase B1). */
+export function budgetConflictSegments(
+    budget: Budget
+): BudgetConflictSegment[] {
+    return budgetSegments(budget).map(segment => ({
+        startDate: segment.startDate,
+        endDate: segment.endDate,
+        includeChildCategories: Boolean(segment.includeChildCategories),
+    }));
+}
+
+function identitySegments(
+    identity: BudgetConflictIdentity
+): BudgetConflictIdentity[] {
+    if (!identity.segments || identity.segments.length === 0) {
+        return [identity];
+    }
+
+    return identity.segments.map(segment => ({
+        ...identity,
+        startDate: segment.startDate,
+        endDate: segment.endDate,
+        includeChildCategories: segment.includeChildCategories,
+        segments: undefined,
+    }));
 }
 
 function monthKey(date: string): string {
     return date.slice(0, 7);
 }
 
-// Do the two budgets' applicable calendar-month ranges overlap? Same
-// [startMonth, endMonth-or-open] model the Phase 1 rule uses for
-// "does this budget apply to month X".
+// Do the two budgets' applicable calendar-month ranges overlap? The
+// months each budget's whole periods cover (budgetCoverage, Phase A3) -
+// for MONTHLY and CUSTOM that is the [startMonth, endMonth-or-open]
+// model of the Phase 1 rule; a QUARTERLY / YEARLY budget also covers the
+// rest of its last period.
 export function budgetMonthRangesOverlap(
-    a: Pick<BudgetConflictIdentity, "startDate" | "endDate">,
-    b: Pick<BudgetConflictIdentity, "startDate" | "endDate">
+    a: Pick<BudgetConflictIdentity, "startDate" | "endDate" | "periodType">,
+    b: Pick<BudgetConflictIdentity, "startDate" | "endDate" | "periodType">
 ): boolean {
-    const aStart = monthKey(a.startDate);
-    const bStart = monthKey(b.startDate);
+    const aCoverage = budgetCoverage(a);
+    const bCoverage = budgetCoverage(b);
 
-    const aEnd = a.endDate
-        ? monthKey(a.endDate)
+    const aStart = monthKey(aCoverage.start);
+    const bStart = monthKey(bCoverage.start);
+
+    const aEnd = aCoverage.end
+        ? monthKey(aCoverage.end)
         : OPEN_ENDED_MONTH;
 
-    const bEnd = b.endDate
-        ? monthKey(b.endDate)
+    const bEnd = bCoverage.end
+        ? monthKey(bCoverage.end)
         : OPEN_ENDED_MONTH;
 
     return aStart <= bEnd && bStart <= aEnd;
 }
 
-// Same category, currency and business-entity scope, and overlapping
-// applicable months. periodType-agnostic on purpose: two budgets that
-// would both be counted for one category in one month are duplicates
-// however each one labels its period. Different month / currency /
-// entity scopes never conflict.
+// Overlapping category scope, same currency and business-entity scope,
+// and overlapping applicable months. periodType-agnostic on purpose: two
+// budgets that would both be counted for one category in one month are
+// duplicates however each one labels its period. Different month /
+// currency / entity scopes never conflict.
+//
+// Category scope (Phase A3, D6): the same category, or - when one budget
+// includes its subcategories - a category inside that budget's subtree
+// (`categoryParentById`, see budgetCategoryScope.ts). Without the map
+// only identical categories conflict, the original rule.
 export function budgetIdentitiesConflict(
     a: BudgetConflictIdentity,
-    b: BudgetConflictIdentity
+    b: BudgetConflictIdentity,
+    categoryParentById?: CategoryParentMap
 ): boolean {
     if (
-        (a.categoryId ?? null) !==
-        (b.categoryId ?? null)
+        !budgetCategoryScopesOverlap(
+            {
+                categoryId: a.categoryId ?? null,
+                includeChildCategories: a.includeChildCategories,
+            },
+            {
+                categoryId: b.categoryId ?? null,
+                includeChildCategories: b.includeChildCategories,
+            },
+            categoryParentById
+        )
     ) {
         return false;
     }
@@ -278,7 +359,8 @@ export function budgetIdentitiesConflict(
 // rows - BudgetRepository.getAll does.
 export function findConflictingBudget(
     candidate: BudgetConflictIdentity,
-    existing: readonly Budget[]
+    existing: readonly Budget[],
+    categoryParentById?: CategoryParentMap
 ): Budget | null {
     for (const budget of existing) {
         if (
@@ -292,12 +374,28 @@ export function findConflictingBudget(
             continue;
         }
 
-        if (
-            budgetIdentitiesConflict(
-                candidate,
-                budget
+        // Phase B1: segment by segment, so a version that includes
+        // subcategories only conflicts over the months it is in force.
+        // Without history each side is a single segment - the pre-B1
+        // check exactly.
+        const existingParts = identitySegments({
+            ...budget,
+            segments: budget.history
+                ? budgetConflictSegments(budget)
+                : undefined,
+        });
+
+        const conflict = identitySegments(candidate).some(part =>
+            existingParts.some(existing =>
+                budgetIdentitiesConflict(
+                    part,
+                    existing,
+                    categoryParentById
+                )
             )
-        ) {
+        );
+
+        if (conflict) {
             return budget;
         }
     }

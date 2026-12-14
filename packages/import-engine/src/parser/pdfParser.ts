@@ -8,6 +8,13 @@ import {
     type MoneyMarker,
     type ParsedMoney,
 } from "../normalizer/moneyNormalizer";
+import {
+    parseStatementCodeLegend,
+    STATEMENT_CODE_COLUMN,
+    STATEMENT_CODE_TOKEN_RE,
+    statementCodeInfoOf,
+    type StatementCodeLegend,
+} from "./statementCodes";
 
 let workerConfigured = false;
 
@@ -53,6 +60,9 @@ type Transaction = {
     debit: string;
     credit: string;
     balance: string;
+    // The posting code printed after the amount (see statementCodes.ts),
+    // "" when none.
+    code: string;
 };
 
 // A transaction's trailing financial cells take one of these structural
@@ -91,6 +101,9 @@ type TailMatch = {
     // Debit/Credit columns held the value (0 = first, 1 = second).
     columnIndex: 0 | 1 | null;
     balance: ParsedMoney | null;
+    // A non-C/D posting code printed as the row's last token, directly
+    // after the amount - read only on a document with a code legend.
+    code?: string | null;
 };
 
 // Column facts read from the statement's own table header line, when
@@ -102,6 +115,9 @@ type HeaderLayout = {
     // Where a dedicated reference/cheque column sits relative to the
     // description column.
     referenceSide: "before" | "after" | null;
+    // The statement's own posting-code legend (C=Credit; D=Debit; ...),
+    // when it prints one - see statementCodes.ts.
+    codeLegend?: StatementCodeLegend | null;
 };
 
 type RawTransaction = {
@@ -118,6 +134,8 @@ type RawTransaction = {
     balanceText: string;
     balanceValue: number | null;
     type: MoneyMarker | null;
+    // See TailMatch.code. Never used as direction evidence.
+    code: string | null;
 };
 
 // Date fragments (not full-line patterns) so a date can be matched at the
@@ -584,10 +602,28 @@ function findTail(
         k = previous;
     }
 
-    return classifyTail(
+    const match = classifyTail(
         cells,
         layout.debitFirst !== null,
     );
+
+    // A posting code other than C/D, printed as the row's very last
+    // token directly after its amount. Read only when the statement
+    // defines its posting codes in a legend; it is kept as printed and
+    // never treated as a direction (see statementCodes.ts).
+    if (
+        match &&
+        layout.codeLegend &&
+        last + 1 === lastIndex &&
+        next !== undefined &&
+        STATEMENT_CODE_TOKEN_RE.test(next) &&
+        markerFromToken(next, true) === null &&
+        !CURRENCY_TOKEN_RE.test(next)
+    ) {
+        return { ...match, code: next };
+    }
+
+    return match;
 }
 
 // hasDebitCreditColumns: the statement's own header names separate
@@ -1107,6 +1143,7 @@ function buildRawTransaction(
                       ),
             balanceValue,
             type: null,
+            code: tail.code ?? null,
         },
     };
 }
@@ -1261,6 +1298,95 @@ function isUndatedPosting(
     return true;
 }
 
+// A row whose narration wrapped onto the next line, taking its code with
+// it - "21 Jun 25 SHOP 1,211.73 AUD (Pay in" / "EMIs) 68,277.92 D": the
+// dated line ends in a number (here a foreign amount quoted in the
+// narration) and looks complete on its own, so it would otherwise be read
+// as an uncoded row plus a separate undated posting. Joined only when the
+// structure proves they are one row:
+//   - the statement has a code legend, so every posting prints a code;
+//   - the dated row printed none and has no other direction evidence
+//     (an amount-only row - no sign, column or running balance);
+//   - the line directly below it prints no date and ends in an amount
+//     followed by a C/D marker or a code the legend defines.
+// The joined row keeps every printed token: its amount and code are the
+// continuation's, and the dated line's trailing number becomes part of
+// the narration. Never consults a bank name, a description or an amount
+// value. Returns null when the two lines are not provably one row.
+function wrappedRowContinuation(
+    previous: {
+        tail: TailMatch;
+        transaction: RawTransaction;
+        block: RawLine[];
+    },
+    line: RawLine,
+    layout: HeaderLayout,
+): { tail: TailMatch; transaction: RawTransaction; block: RawLine[] } | null {
+    const legend = layout.codeLegend;
+    const before = previous.transaction;
+
+    if (
+        !legend ||
+        previous.tail.shape !== "amount-only" ||
+        previous.tail.balance !== null ||
+        before.explicit !== null ||
+        before.column !== null ||
+        before.code !== null
+    ) {
+        return null;
+    }
+
+    const lineTail = findTail(tokensForBlock([line]), layout);
+
+    if (
+        !lineTail ||
+        lineTail.shape !== "amount-only" ||
+        lineTail.amount.kind !== "value" ||
+        !(
+            lineTail.amount.marker !== null ||
+            (lineTail.code !== null &&
+                lineTail.code !== undefined &&
+                legend.has(lineTail.code))
+        )
+    ) {
+        return null;
+    }
+
+    const lineText = tokensForBlock([line])
+        .slice(0, lineTail.startPos)
+        .join(" ");
+
+    if (
+        TOTAL_ROW_RE.test(lineText) ||
+        OPENING_ROW_RE.test(lineText) ||
+        CLOSING_ROW_RE.test(lineText)
+    ) {
+        return null;
+    }
+
+    const block = [...previous.block, line];
+    const tail = findTail(tokensForBlock(block), layout);
+
+    // The joined row must end exactly in the continuation's own amount
+    // and code, with the whole dated line before it as narration.
+    if (
+        !tail ||
+        tail.shape !== "amount-only" ||
+        tail.amount.digits !== lineTail.amount.digits ||
+        tail.amount.marker !== lineTail.amount.marker ||
+        (tail.code ?? null) !== (lineTail.code ?? null) ||
+        tail.startPos <= previous.tail.startPos
+    ) {
+        return null;
+    }
+
+    const built = buildRawTransaction(block, tail, layout);
+
+    return built?.kind === "transaction"
+        ? { tail, transaction: built.transaction, block }
+        : null;
+}
+
 // The undated posting printed on `line`, when it is one, dated like the
 // previous row when `contiguous` (directly below it), else with no date.
 function undatedPostingRow(
@@ -1300,8 +1426,12 @@ function undatedPostingRow(
 
 function extractBankTransactions(
     lines: RawLine[],
+    codeLegend: StatementCodeLegend | null,
 ): Transaction[] {
-    const layout = detectHeaderLayout(lines);
+    const layout: HeaderLayout = {
+        ...detectHeaderLayout(lines),
+        codeLegend,
+    };
 
     const raw: RawTransaction[] = [];
 
@@ -1310,11 +1440,13 @@ function extractBankTransactions(
         balance: number;
     } | null = null;
 
-    // The last row taken (dated or undated) and the index of the line
-    // after it - an undated posting directly below it continues it.
+    // The last row taken (dated or undated), its lines, and the index of
+    // the line after it - an undated posting directly below it continues
+    // it.
     let previous: {
         tail: TailMatch;
         transaction: RawTransaction;
+        block: RawLine[];
         end: number;
     } | null = null;
 
@@ -1341,6 +1473,24 @@ function extractBankTransactions(
             // group. Elsewhere inside the transaction table (e.g. after
             // a page break) no date can be associated, so it is kept
             // with none - validation then flags it for review.
+            //
+            // Checked first: a line directly below a row that is that
+            // row's wrapped remainder (see wrappedRowContinuation) joins
+            // it - before any uncoded-row classification sees the row.
+            const continuation: ReturnType<
+                typeof wrappedRowContinuation
+            > =
+                current && previous && previous.end === i
+                    ? wrappedRowContinuation(previous, current, layout)
+                    : null;
+
+            if (continuation && previous) {
+                raw[raw.length - 1] = continuation.transaction;
+                previous = { ...continuation, end: i + 1 };
+                i += 1;
+                continue;
+            }
+
             if (
                 current &&
                 previous &&
@@ -1356,7 +1506,11 @@ function extractBankTransactions(
 
                 if (posting) {
                     raw.push(posting.transaction);
-                    previous = { ...posting, end: i + 1 };
+                    previous = {
+                        ...posting,
+                        block: [current],
+                        end: i + 1,
+                    };
                 }
             }
 
@@ -1429,6 +1583,7 @@ function extractBankTransactions(
                 previous = {
                     tail,
                     transaction: built.transaction,
+                    block,
                     end: j,
                 };
             } else if (
@@ -1471,27 +1626,36 @@ function extractBankTransactions(
                 ? transaction.amountDigits
                 : "",
         balance: transaction.balanceText,
+        code: transaction.code ?? "",
     }));
 }
 
+// codeLegend: the statement's posting-code legend, when it prints one.
+// Only then does the document get a "Statement Code" column (each row's
+// printed code, "" for none) and its statementCodes info - every other
+// document keeps exactly the original eight columns.
 function buildBankDocument(
     transactions: Transaction[],
+    codeLegend: StatementCodeLegend | null,
 ): CsvDocument {
-    return {
-        headers: [
-            "Date",
-            "Description",
-            "Amount",
-            "Type",
-            "Reference",
-            "Debit",
-            "Credit",
-            "Balance",
-        ],
+    const headers = [
+        "Date",
+        "Description",
+        "Amount",
+        "Type",
+        "Reference",
+        "Debit",
+        "Credit",
+        "Balance",
+    ];
+
+    const document: CsvDocument = {
+        headers: codeLegend
+            ? [...headers, STATEMENT_CODE_COLUMN]
+            : headers,
         rows: transactions.map(
-            (transaction, index) => ({
-                rowNumber: index + 1,
-                values: [
+            (transaction, index) => {
+                const values = [
                     transaction.date,
                     transaction.description,
                     transaction.amount,
@@ -1500,10 +1664,24 @@ function buildBankDocument(
                     transaction.debit,
                     transaction.credit,
                     transaction.balance,
-                ],
-            }),
+                ];
+
+                return {
+                    rowNumber: index + 1,
+                    values: codeLegend
+                        ? [...values, transaction.code]
+                        : values,
+                };
+            },
         ),
     };
+
+    if (codeLegend) {
+        document.statementCodes =
+            statementCodeInfoOf(codeLegend);
+    }
+
+    return document;
 }
 
 function splitGenericLine(
@@ -1582,13 +1760,18 @@ export function parsePdfText(
 ): PdfParseResult {
     const lines = normalizeLines(text);
 
+    const codeLegend = parseStatementCodeLegend(
+        lines.map((line) => line.text),
+    );
+
     const transactions =
-        extractBankTransactions(lines);
+        extractBankTransactions(lines, codeLegend);
 
     if (transactions.length > 0) {
         return {
             document: buildBankDocument(
                 transactions,
+                codeLegend,
             ),
             structured: true,
         };

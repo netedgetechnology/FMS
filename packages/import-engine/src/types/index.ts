@@ -6,7 +6,95 @@ export interface CsvRow {
 export interface CsvDocument {
     headers: string[];
     rows: CsvRow[];
+    // How the transaction table was located (spreadsheet imports only -
+    // see parser/transactionTableDetector.ts). Optional and plain data,
+    // so a document from any other source, or an older saved draft,
+    // simply has none.
+    tableDetection?: TableDetectionInfo;
+    // The statement's own posting-code legend (PDF imports only - see
+    // parser/statementCodes.ts). Absent on every document without one.
+    statementCodes?: StatementCodeInfo;
 }
+
+// A statement's posting-code legend ("C=Credit ; D=Debit; M=Monthly
+// Installments ...") as read from the document itself.
+export interface StatementCodeInfo {
+    // The document column holding each row's printed code.
+    column: string;
+    // Every code the legend defines -> its printed meaning.
+    legend: Record<string, string>;
+    // The codes the legend establishes as memo lines (neither debit nor
+    // credit; left out of the statement's own balance arithmetic).
+    memoCodes: string[];
+}
+
+// The posting code printed on one row (other than a C/D direction
+// marker), kept exactly as printed.
+export interface StatementCode {
+    code: string;
+    // The legend's meaning for the code; null when the legend doesn't
+    // define it.
+    meaning: string | null;
+    // True only when the legend reliably establishes the row as a memo
+    // line - see parser/statementCodes.ts. Unknown codes are never memo.
+    memo: boolean;
+    // True for an UNCODED line: a row printed with no posting code at all
+    // (code "") on a statement whose legend codes every posting, and with
+    // no other direction evidence. Not a debit or credit by the
+    // statement's own coding, so it is handled as a memo line (memo is
+    // also true) - see parser/statementCodes.ts.
+    uncoded?: boolean;
+}
+
+export type TableDetectionConfidence =
+    | "high"
+    | "medium"
+    | "low";
+
+// One plausible transaction table found in a workbook - the chosen one,
+// or an alternative the user may pick instead.
+export interface TableCandidateSummary {
+    sheetName: string;
+    // 1-based row number in the worksheet, as the spreadsheet itself
+    // numbers it.
+    headerRowNumber: number;
+    headers: string[];
+    // Rows with a recognizable date AND amount under the header's own
+    // date/amount columns.
+    transactionRowCount: number;
+    confidence: TableDetectionConfidence;
+}
+
+export interface TableDetectionInfo
+    extends TableCandidateSummary {
+    // "vocabulary": header recognized by its column names and its rows
+    // validated by their data. "structure": no recognizable header -
+    // fell back to the longest consistently-wide run of rows.
+    // "user": the user chose this sheet/header row explicitly.
+    method: "vocabulary" | "structure" | "user";
+    // Rows handed to normalization (transaction rows plus any incomplete
+    // rows inside the table, which surface as validation errors rather
+    // than being dropped).
+    bodyRowCount: number;
+    firstBodyRowNumber: number | null;
+    lastBodyRowNumber: number | null;
+    // True when the result must not be imported until the user confirms
+    // the sheet/header row (low confidence, or another table is about as
+    // plausible).
+    requiresConfirmation: boolean;
+    reason: string | null;
+    // Other plausible tables (other sheets/regions), best first.
+    alternatives: TableCandidateSummary[];
+    // Content-sniffed workbook container format.
+    fileFormat: SpreadsheetFileFormat;
+}
+
+export type SpreadsheetFileFormat =
+    | "ooxml-zip"
+    | "biff-cfb"
+    | "spreadsheetml-xml"
+    | "html-table"
+    | "delimited-text";
 
 // The transaction *channel* - how the money moved (UPI/IMPS/NEFT/RTGS/
 // Cash/Cheque/Credit Card). Distinct from and never derived from DR/CR
@@ -71,6 +159,12 @@ export interface NormalizedTransactionCandidate {
     // categories; the desktop layer fills it in from a previously-learned
     // rule and/or a per-row manual selection in the Import Preview.
     categoryId?: string | null;
+    // The posting code the statement printed after the amount when it is
+    // not a C/D direction marker (e.g. "M"), and what the statement's own
+    // legend says it means. Absent/null for every other row. A memo line
+    // (statementCode.memo) is neither a debit nor a credit: its type is
+    // left null and the desktop preview skips it by default.
+    statementCode?: StatementCode | null;
     rawData: Record<string, string>;
 }
 
