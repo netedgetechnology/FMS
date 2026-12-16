@@ -9,6 +9,10 @@ import {
     PopoverTrigger,
 } from "@/components/ui/popover";
 import { useMoneyFormatter } from "@/core/formatting";
+import { ReminderNotificationsPanel } from "@/modules/notifications/components/ReminderNotificationsPanel";
+import { useNotificationCenter } from "@/modules/notifications/hooks/useNotificationCenter";
+import { requestNotificationCheck } from "@/modules/notifications/services/notificationCheckScheduler";
+import type { AppNotification } from "@/modules/notifications/types";
 
 import { useBudgetAlerts } from "../hooks/useBudgetAlerts";
 import {
@@ -24,6 +28,11 @@ import {
 // (the app's one notification area, sonner) the first time each alert
 // appears in this app session. Alerts are derived from the spending
 // engine on every check and never stored - see budgetAlerts.ts.
+//
+// Phase 5 (Recurring Expenses) adds the persistent reminders above the
+// budget alerts, in their own section. Budget alerts are unchanged; the
+// badge counts the active budget alerts plus the UNREAD reminders. On a
+// database without the notifications table the bell is exactly as before.
 // ---------------------------------------------------------------------
 
 /**
@@ -42,6 +51,7 @@ const STATE_CLASSES: Record<BudgetAlert["state"], string> = {
 
 export function BudgetAlertsBell() {
     const { alerts, loaded, refresh } = useBudgetAlerts();
+    const reminders = useNotificationCenter();
     const formatMoney = useMoneyFormatter();
     const navigate = useNavigate();
     const { pathname } = useLocation();
@@ -93,12 +103,28 @@ export function BudgetAlertsBell() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [alerts, loaded]);
 
+    const openReminder = (reminder: AppNotification) => {
+        setOpen(false);
+        void reminders.markRead(reminder.id);
+
+        if (reminder.linkPath) {
+            navigate(reminder.linkPath);
+        }
+    };
+
     const overCount = alerts.filter(alert => alert.state === "over").length;
+    const unreadReminders = reminders.available ? reminders.unreadCount : 0;
+    // From the count of ALL unread critical reminders (the bell lists a preview).
+    const criticalReminders = reminders.available && reminders.unreadCriticalCount > 0;
+    const badgeCount = alerts.length + unreadReminders;
 
     const label =
         alerts.length === 0
             ? "Budget alerts: none"
             : `Budget alerts: ${alerts.length}`;
+    const fullLabel = reminders.available
+        ? `${label}. Unread reminders: ${unreadReminders}`
+        : label;
 
     return (
         <Popover
@@ -108,35 +134,56 @@ export function BudgetAlertsBell() {
 
                 if (next) {
                     void refresh();
+                    requestNotificationCheck("manual");
                 }
             }}
         >
             <PopoverTrigger
-                aria-label={label}
-                title={label}
+                aria-label={fullLabel}
+                title={fullLabel}
                 data-testid="budget-alerts-bell"
                 className="relative inline-flex h-11 w-11 items-center justify-center rounded-xl border border-transparent bg-background transition-colors hover:bg-muted hover:text-foreground aria-expanded:bg-muted"
             >
                 <IconBell size={20} />
 
-                {alerts.length > 0 && (
+                {badgeCount > 0 && (
                     <span
+                        data-testid="bell-badge"
                         className={
                             "absolute right-1.5 top-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1 text-[11px] font-semibold leading-none text-white " +
-                            (overCount > 0 ? "bg-red-600" : "bg-amber-500")
+                            (overCount > 0 || criticalReminders ? "bg-red-600" : "bg-amber-500")
                         }
                     >
-                        {alerts.length}
+                        {badgeCount}
                     </span>
                 )}
             </PopoverTrigger>
 
             <PopoverContent
                 align="end"
-                aria-label="Budget alerts"
-                className="w-[380px] border border-slate-200 bg-white p-0 shadow-lg"
+                aria-label={reminders.available ? "Notifications" : "Budget alerts"}
+                className="w-[400px] border border-slate-200 bg-white p-0 shadow-lg"
             >
-                <div className="border-b border-slate-100 px-4 py-3">
+                {reminders.available && (
+                    <div className="border-b-4 border-slate-100">
+                        <ReminderNotificationsPanel
+                            active={reminders.active}
+                            history={reminders.history}
+                            activeCount={reminders.activeCount}
+                            historyCount={reminders.historyCount}
+                            unreadCount={reminders.unreadCount}
+                            onOpen={openReminder}
+                            onMarkRead={id => void reminders.markRead(id)}
+                            onMarkAllRead={() => void reminders.markAllRead()}
+                            onViewAll={tab => {
+                                setOpen(false);
+                                navigate(tab === "HISTORY" ? "/notifications?tab=history" : "/notifications");
+                            }}
+                        />
+                    </div>
+                )}
+
+                <div className="border-b border-slate-100 px-4 py-3" data-testid="budget-alerts-section">
                     <div className="text-sm font-semibold text-slate-900">
                         Budget alerts
                     </div>

@@ -66,11 +66,12 @@ function migrate(db: DatabaseSync): void {
 const rows = (db: DatabaseSync, sql: string) => db.prepare(sql).all() as Record<string, unknown>[];
 
 describe("migration 058 - financial plan ownership", () => {
-    it("is registered once, as the last migration, right after 057 (approved 2026-12-14)", () => {
+    it("is registered once, right after 057 and before 059 (approved 2026-12-14)", () => {
         expect(FinancialPlanOwnershipMigration.version).toBe(58);
         expect(migrations.filter(m => m.version === 58)).toEqual([FinancialPlanOwnershipMigration]);
-        expect(migrations[migrations.length - 1]).toBe(FinancialPlanOwnershipMigration);
-        expect(migrations[migrations.length - 2]!.version).toBe(57);
+        const index = migrations.indexOf(FinancialPlanOwnershipMigration);
+        expect(migrations[index - 1]!.version).toBe(57);
+        expect(migrations[index + 1]!.version).toBe(59);
     });
 
     it("adds the two nullable columns and the ownership index", () => {

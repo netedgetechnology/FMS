@@ -13,6 +13,8 @@ import TransactionsPage from "@/modules/transactions/pages/TransactionsPage";
 import { FinancialPlansPage } from "@/modules/financial-plans/pages";
 import { FinancialGoalsPage } from "@/modules/financial-goals/pages";
 import { BudgetsPage } from "@/modules/budgets/pages";
+import { RecurringExpensesPage } from "@/modules/recurring-expenses/pages";
+import { NotificationsPage } from "@/modules/notifications/pages";
 import { ImportRulesPage, ImportsPage } from "@/modules/imports/pages";
 import ReconciliationPage from "@/modules/reconciliation/pages";
 import { DocumentsPage } from "@/modules/documents/pages/DocumentsPage";
@@ -63,6 +65,15 @@ export default function AppRoutes() {
         <Route
           path="/budgets"
           element={<BudgetsPage />}
+        />
+
+        <Route
+          path="/recurring-expenses"
+          element={<RecurringExpensesPage />}
+        />
+        <Route
+          path="/notifications"
+          element={<NotificationsPage />}
         />
         <Route
           path="/imports"

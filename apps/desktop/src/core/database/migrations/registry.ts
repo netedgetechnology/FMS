@@ -54,6 +54,8 @@ import { BudgetIncludeChildCategoriesMigration } from "./055_budget_include_chil
 import { TransactionRefundLinkMigration } from "./056_transaction_refund_link";
 import { BudgetHistoryMigration } from "./057_budget_history";
 import { FinancialPlanOwnershipMigration } from "./058_financial_plan_ownership";
+import { RecurringExpensesMigration } from "./059_recurring_expenses";
+import { NotificationsMigration } from "./060_notifications";
 
 // Version 43 is retired: a since-removed migration (transfer links) was
 // applied to some development databases, and MigrationEngine skips any
@@ -115,5 +117,7 @@ export const migrations = [
     TransactionRefundLinkMigration,
     BudgetHistoryMigration,
     FinancialPlanOwnershipMigration,
+    RecurringExpensesMigration,
+    NotificationsMigration,
 ];
 

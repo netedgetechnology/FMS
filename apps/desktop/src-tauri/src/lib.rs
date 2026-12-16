@@ -9,8 +9,10 @@ mod loan_create;
 mod loan_delete;
 mod loan_payment;
 mod loan_setup;
+mod notifications;
 mod overdraft_update;
 mod rate_change;
+mod recurring_expenses;
 mod storage;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -45,6 +47,8 @@ pub fn run() {
             overdraft_update::update_overdraft_atomic,
             rate_change::record_rate_change_atomic,
             budget_history::apply_budget_change_atomic,
+            recurring_expenses::apply_recurring_expense_change_atomic,
+            notifications::apply_notification_changes_atomic,
             category_import::create_categories_atomic,
             category_import::save_category_csv_template,
         ])

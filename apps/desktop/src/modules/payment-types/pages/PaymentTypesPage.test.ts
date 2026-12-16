@@ -37,7 +37,7 @@ describe("Sidebar - Payment Type", () => {
     it("leaves every other item in its original order", () => {
         expect(menu.map(item => item.label).filter(label => label !== "Payment Type")).toEqual([
             "Dashboard", "Accounts", "Business Entities", "Transactions", "Imports", "Import Rules",
-            "Budgets", "Financial Plans", "Financial Goals", "Investments", "Loans", "Reports",
+            "Budgets", "Recurring Expenses", "Financial Plans", "Financial Goals", "Investments", "Loans", "Reports",
             "Categories", "Reconciliation",
         ]);
     });

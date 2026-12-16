@@ -11,6 +11,7 @@ import {
   IconWallet,
   IconTarget,
   IconPigMoney,
+  IconRepeat,
   IconChartBar,
   IconReportAnalytics,
   IconCategory,
@@ -35,6 +36,7 @@ export const menu = [
   // Sub-entry of Imports (indented below it).
   { icon: IconWand, label: "Import Rules", path: "/imports/rules", child: true },
   { icon: IconWallet, label: "Budgets", path: "/budgets" },
+  { icon: IconRepeat, label: "Recurring Expenses", path: "/recurring-expenses" },
   { icon: IconWallet, label: "Financial Plans", path: "/financial-plans" },
   { icon: IconTarget, label: "Financial Goals", path: "/financial-goals" },
   { icon: IconPigMoney, label: "Investments", path: "/investments" },
